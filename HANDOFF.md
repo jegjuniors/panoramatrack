@@ -1,7 +1,7 @@
 # PanoramaTrack — Handoff
 
-**Version:** v49.20 *(unambiguous date readout under every clock in/out field — no migration. v49.19: light-mode logo shown as a rounded dark card — CSS only. v49.18: employee "Export my timecard (PDF)" on My Timecard, submitted-only, shared via the phone share sheet — no migration. v49.16's notes migration has been run — notes work in the live app)*
-**Last handoff update:** November 12, 2026
+**Version:** v49.21 *(company time zone (admin setting, default Calgary) used everywhere + phone-clock correction + fixed the winter pay-period DST bug — **two migrations, not yet run; NOT committed**. v49.20: date readout under every clock field. v49.19: light-mode logo card. v49.18: employee PDF export)*
+**Last handoff update:** December 14, 2026
 
 > This is the living handoff file. Sections 1–4 below are the current state — read them first.
 > Everything under "Reference & History" is background: architecture, DB schema, standing build
@@ -11,43 +11,27 @@
 
 ## 1. Current Status — what was just completed
 
-- **v49.20 — unambiguous date readout on every clock in/out field.** `app.js`/`index.html`/
-  `styles.css`, **no migration.** Trigger: on a day-first phone the native `datetime-local` input
-  showed `06/11/2026` (= 6 Nov) and was misread as month/day — the app was storing/loading the
-  right value all along (`toLocal` is local-time, no UTC shift). The browser renders the field in
-  the *device* locale and the app can't control that, so each of the 4 fields (`edit-in/out`,
-  `mytc-edit-in/out`) now has a `.dt-readout` line under it: "Fri 6 Nov 2026 · 6:50 AM".
-  `fmtDtReadout` parses the `YYYY-MM-DDTHH:MM` string directly (no Date/UTC round-trip; invalid
-  dates → blank). Programmatic writes go through `setDtValue(id,v)` (sets + refreshes, since
-  `.value=` fires no event); user picks are caught by one delegated `input`/`change` listener.
-  Version badge/`app_version` → v49.20.
-- **v49.19 — light-mode logo card.** `styles.css` + `index.html` only (no migration). The logo WebP
-  has an opaque black background, so in light mode it showed as a harsh black rectangle. The 5
-  in-app logo `<img>`s (kiosk, two login screens, supervisor + admin headers) now carry class
-  `pt-logo`; light/auto-light gives them `border-radius:8px` + a soft shadow. The black loading
-  overlay logo is untouched. Version badge/`app_version` → v49.19. Committed (4480bf8). A proper fix
-  later = transparent logo with dark "Panorama" text swapped by theme (needs the original SVG/PNG).
-- **v49.18 — "Export my timecard (PDF)" on My Timecard (employee).** `app.js`/`index.html` only,
-  **no migration, no Edge Function.** A button on the My Timecard screen produces a PDF copy of the
-  employee's own timecard in the same look as the supervisor/master PDFs, shared via the phone's
-  share sheet (`navigator.share` with a file; falls back to a normal download on desktop).
-  1. **Gate:** only once *every* site the employee worked in the period is at `emp_submitted` or
-     later (`canExportMyTimecard`). The button always shows; unsubmitted → alert "Submit your
-     timecard first" (names the still-open sites). A pull-back re-locks it. Checked against a fresh
-     DB fetch of punches + status rows, not the panel cache.
-  2. **Two taps, on purpose:** tap Export → fetch + gate + build the PDF → "Your timecard PDF is
-     ready" confirm → tap **Share / save PDF**. `navigator.share` must run inside a tap and iOS can
-     reject it after a network fetch, so the share is split from the build (`exportMyTimecard` /
-     `shareMyTcPdf`). Cancelling the share sheet (AbortError) does nothing.
-  3. **Own renderer (option C):** new `renderEmployeeTimecardPdf`; `generatePDF` and
-     `generateMasterPDF` are untouched. Differences: "EMPLOYEE COPY" badge + "Generated …" in the
-     header, "SUBMITTED: <date>" in place of the supervisor line, signature line reads "Employee
-     signature". Open punches use the employee's own estimate with "(est.)" (same as master PDF).
-  4. **Pending lunch waives (option A):** the PDF uses `paidHours`, so lunch is *deducted* until a
-     supervisor approves — the PDF can be lower than the optimistic on-screen total. Affected day
-     rows get a "*" and a footnote (`myTcPendingWaiveInfo`).
-  - Version badge/`app_version` → v49.18. Email-the-PDF was discussed and deliberately left for a
-    later version (see Next Steps).
+- **v49.21 — company time zone + server clock (+ pay-period DST fix).** `app.js`/`index.html`/
+  `submission-notify-edge-function.ts`, **two migrations (not run yet)**. Trigger: a Calgary
+  employee's phone was set to Winnipeg and the app showed (and computed with) Winnipeg time.
+  1. **Admin setting** "Company time zone" (Settings tab, top) → `pt_settings.app_timezone`,
+     default `America/Edmonton`. Every clock, log, PDF, Excel, pay rule (rounding, scheduled
+     start/end, estimates), day bucket, pay period and the clock in/out edit fields now use it via
+     the new `z*` helpers (`zParts`/`zMake`/`zSetTime`/`zAddDays`/`zDayNum`/`zFromInput`/
+     `zFromDateStr`; all `toLocale*` calls carry `timeZone:APP_TZ`). The phone's zone is ignored.
+  2. **Phone-clock correction:** `syncServerClock()` reads the site's own HTTP `Date` header at
+     boot + on wake (≥5 min apart); if the phone is ≥1 min off, `nowDate()` (which replaced every
+     `new Date()`) uses server time, so a hand-set clock can't stamp a punch at the wrong moment.
+  3. **Punch-screen notice** (`#kiosk-tz-note`, amber) when the phone's zone or clock disagrees.
+  4. **Found + fixed a live bug:** the old `getPeriodByOffset` worked in device-local ms from a
+     summer anchor, so since clocks fell back **Nov 1 2026 every period started on the Sunday**
+     (e.g. Nov 29–Dec 13 instead of Nov 30–Dec 13). Status/notes/submission rows written since
+     then carry that Sunday `period_start` → `migration_fix_period_start_dst.sql` moves them.
+  5. Email notice date now in the company zone (Edge Function must be re-pasted).
+  - Version badge/`app_version` → v49.21. Detail in the changelog.
+- **v49.20** — spelled-out date readout under every clock in/out field. No migration.
+- **v49.19** — light-mode logo shown as a rounded dark card. CSS only.
+- **v49.18** — employee "Export my timecard (PDF)" on My Timecard. No migration. Detail in the changelog.
 - **v49.17** — start-time flag: supervisors now see/fix it, it holds back Send to office + Force
   submit, and a bug where any punch edit wiped the confirmed start time is fixed. No migration.
   Detail in the changelog.
@@ -63,7 +47,7 @@
 
 ## 2. Active State
 
-- **Branch:** `main` — v49.20 (date readout) committed + pushed Nov 12; `node --check` OK + 7-case formatter harness passes (run against the real `fmtDtReadout` sliced from `app.js`); not checked on a device. Untracked scratch files `CURRENT_STATE.md`, `app-DESKTOP-DIE9BC6.js`, `index-DESKTOP-DIE9BC6.html` are OneDrive/old copies and deliberately not committed.
+- **Branch:** `main` — **v49.21 coded, NOT committed/pushed** (working tree: `app.js`, `index.html`, `submission-notify-edge-function.ts`, new `migration_app_timezone.sql` + `migration_fix_period_start_dst.sql`, this file). `node --check` OK. Harnesses (real code sliced from `app.js`): 37 time-zone assertions give byte-identical results with the machine set to Calgary, Winnipeg, Newfoundland, Tokyo and UTC (DST days, midnight edges, rounding, sched start/end, input round-trips, periods); a ~3,800-sample sweep May 2026–Dec 2027 confirms every period is Mon 00:00–Sun 23:59 Calgary and matches the old code wherever the old code was right; 6 server-clock assertions (1 h behind, 20 min ahead, 20 s ignored, missing header, file://). Not checked on a device. v49.20 committed + pushed Nov 12. Untracked scratch files `CURRENT_STATE.md`, `app-DESKTOP-DIE9BC6.js`, `index-DESKTOP-DIE9BC6.html` are OneDrive/old copies and deliberately not committed.
   v49.16's notes still need their migration, see below.
 - **Build/test status:** no build step and no CI — the app is static `index.html` + `app.js` +
   `styles.css` served as-is. `node --check app.js` passes (current working tree, v49.18 included).
@@ -128,12 +112,32 @@
      period_start, period_end, note, updated_at; unique on employee_id+period_start; RLS disabled
      like the rest). Ran before Oct 30, 2026 (presumably), so it got Supabase's old automatic Data
      API grants — it has no explicit GRANTs in the file, which is fine for the live table only.
+  7. **`migration_app_timezone.sql` — NOT RUN.** Adds `pt_settings.app_timezone` (default
+     `America/Edmonton`). Existing table → no new GRANTs. Until it runs the app still uses Calgary
+     (default) and Settings saves the pay rules but warns the zone wasn't saved.
+  8. **`migration_fix_period_start_dst.sql` — NOT RUN.** Run step 1 (preview) first, then step 2.
+     Moves Sunday `period_start` keys (15-day span) to the Monday in `pt_timecard_status`,
+     `pt_timecard_notes`, `submissions`. Run it **right after deploying v49.21**, and once more a
+     day or two later (phones still on the old version keep writing Sunday keys until they reload).
   - v49.3 through v49.6, v49.11, v49.13, v49.14, v49.15 added no migration.
 - **Submission-notification feature:** code-complete, Edge Function deployed, `RESEND_API_KEY`
   secret set, settings UI wired, confirmed working. Still being watched over a full pay period.
 
 ## 3. Next Steps
 
+00. **Ship v49.21 (in this order):** commit + push → run `migration_app_timezone.sql` → run
+   `migration_fix_period_start_dst.sql` (preview first) → re-paste `submission-notify-edge-function.ts`
+   into the Supabase Dashboard → in the app, Settings shows "Mountain Time (Calgary / Edmonton)".
+   Re-run the DST fix migration a day or two later. **Device check:** set a test phone to Winnipeg
+   (automatic time on) → punch screen shows Calgary time + the amber notice; clock in/out, My
+   Timecard and the edit fields all show Calgary times. Turn automatic time off and move the clock
+   an hour → the notice says it's off and a punch still saves at the real time. Supervisor log
+   "Current" should read Dec 14 – Dec 27 (Monday start); last period's Sent/Submitted states and
+   notes should still show after the fix migration.
+000. **Check exports/periods since Nov 1** for the Sunday bug's side effects: a Sunday shift on a
+   period's first Sunday could appear in two periods, and the Excel week grid started on Sunday
+   (the period's last Sunday was dropped as "outside the 14-day grid", with a warning). Only matters
+   if anyone worked Nov 1, 15, 29 or Dec 13.
 0b. **Real-device check v49.20 date readout:** open Edit punch / Add missed punch (employee) and
    Edit punch / Add manual punch (supervisor/master) on a day-first phone — the bold line under
    each clock field matches the picker, updates on picking a date and on the quick-set buttons,
@@ -192,6 +196,14 @@
 
 ## 4. Blockers / Notes
 
+- **v49.21 rule:** never use `new Date()`, `getHours`/`setHours`/`getDate`/`setDate`/`getDay`, a
+  `toLocale*` call without `timeZone:APP_TZ`, or `new Date('YYYY-MM-DD…')` for wall-clock work —
+  use `nowDate()` and the `z*` helpers. `fmtDtReadout` is the one deliberate exception (pure
+  calendar maths on a string). Server-clock sync relies on the Netlify response `Date` header
+  (same-origin, no service worker); it silently does nothing on `file://`.
+- **The Supabase MCP connector points at a different project ("Order Tracker")**, not
+  PanoramaTrack's database — live data can't be queried from Claude sessions; migrations are still
+  run by hand.
 - **Report-tab export vs. Submissions-panel export still diverge** — and v49.9 found a plausible
   mechanism: `doMasterExcelZip()` was throwing a `ReferenceError` on every single Excel export
   (fixed this version — see Current Status), which meant the `stage='exported'` stamp a few lines
@@ -279,6 +291,25 @@ backfilled, v44.0 and earlier are the original log._
 
 ---
 
+## ✅ v49.21 — Company time zone, server-clock correction, pay-period DST fix
+
+`app.js` + `index.html` + `submission-notify-edge-function.ts`; migrations
+`migration_app_timezone.sql` + `migration_fix_period_start_dst.sql`. Helper block sits just above
+`/* ─── Date/time helpers */`: `APP_TZ` (from `pt_settings.app_timezone` via `applySettingsRow` →
+`setAppTz`, invalid/missing → `America/Edmonton`), `APP_TZ_OPTIONS` (7 Canadian zones for the
+dropdown), `nowDate()` (device time + `_clockSkewMs`), `zParts` (Intl `formatToParts`, cached
+formatter), `zMake` (wall time → instant, two-pass offset solve across DST, Date.UTC-style
+overflow), `zSetTime`/`zAddDays`/`zStartOfDay`/`zEndOfDay`/`zDayNum`/`zFromDateStr`/`zFromInput`,
+`deviceTzMatches`, `syncServerClock` (HEAD `location.pathname?_clk=` no-store, 4 s timeout, ≥60 s
+skew applied, midpoint + 500 ms). `toLocal`/`toDateStr`/`roundTime`/`applySchedEnd`/
+`computeStartTimeOptions`/`fmtHHMM`/start-time pickers/estimate pickers/quick-set buttons/log
+ranges/Excel week grid (now `zDayNum` differences — also fixes a latent DST floor bug)/review date/
+archive cutoff all converted. `getPeriodByOffset` rewritten on whole days from
+`PERIOD_ANCHOR_END_DAY` (Sun May 17 2026): the old ms version put every winter period start on the
+Sunday and flipped to the next period at 11 pm Sunday. Settings save retries without
+`app_timezone` if the column is missing (amber warning). Kiosk `#kiosk-tz-note` refreshed by
+`updateClock`. Edge Function reads `select=*` and formats its date in the stored zone.
+
 ## ✅ v49.20 — Unambiguous date readout under every clock in/out field
 
 `app.js` + `index.html` + `styles.css`; no migration. Helpers sit right after `toLocal`
@@ -288,6 +319,13 @@ readout id is always input id + `-readout`, so any future datetime-local field o
 and `setDtValue` for programmatic writes. CSS: `.dt-readout` uses `var(--txt)` (dark-mode safe) and
 `:empty{display:none}`. Gotcha: never set these fields with a bare `.value=` — the readout won't
 refresh.
+
+## ✅ v49.19 — Light-mode logo shown as a rounded dark card
+
+`styles.css` + `index.html` only. The logo WebP has an opaque black background, so the 5 in-app
+logo `<img>`s (kiosk, two login screens, supervisor + admin headers) carry class `pt-logo`; light /
+auto-light gives them `border-radius:8px` + a soft shadow. Loading-overlay logo untouched. Proper
+fix later = transparent logo with theme-swapped text (needs the original SVG/PNG).
 
 ## ✅ v49.18 — Employee "Export my timecard (PDF)" (submitted-only, phone share sheet)
 

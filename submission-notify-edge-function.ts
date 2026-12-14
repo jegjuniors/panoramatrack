@@ -29,7 +29,7 @@ const corsHeaders = {
 
 interface NotifyItem { employeeName: string; jobsite: string; }
 interface NotifyPayload { supervisorName?: string; periodLabel?: string; items?: NotifyItem[]; }
-interface SettingsRow { submit_notify_enabled?: boolean; submit_notify_emails?: string; }
+interface SettingsRow { submit_notify_enabled?: boolean; submit_notify_emails?: string; app_timezone?: string; }
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -74,7 +74,7 @@ Deno.serve(async (req: Request) => {
   let settingsRow: SettingsRow = {};
   try {
     const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/pt_settings?id=eq.1&select=submit_notify_enabled,submit_notify_emails`,
+      `${SUPABASE_URL}/rest/v1/pt_settings?id=eq.1&select=*`,
       { headers: { apikey: SERVICE_ROLE_KEY, Authorization: `Bearer ${SERVICE_ROLE_KEY}` } }
     );
     if (!res.ok) throw new Error(`pt_settings fetch failed: ${res.status}`);
@@ -101,7 +101,12 @@ Deno.serve(async (req: Request) => {
   }
   const jobsites = [...byJobsite.keys()];
 
-  const dateStr = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  // v49.21: date in the company time zone (the server runs in UTC, which is already "tomorrow"
+  // in Calgary every evening). select=* above so this still works before the column exists.
+  const tz = settingsRow.app_timezone || 'America/Edmonton';
+  let dateStr: string;
+  try { dateStr = new Date().toLocaleDateString('en-US', { timeZone: tz, month: 'short', day: 'numeric', year: 'numeric' }); }
+  catch { dateStr = new Date().toLocaleDateString('en-US', { timeZone: 'America/Edmonton', month: 'short', day: 'numeric', year: 'numeric' }); }
   const subject = jobsites.length === 1
     ? `Timecards submitted to office — ${jobsites[0]} — ${dateStr}`
     : `Timecards submitted to office — ${jobsites[0]} (+${jobsites.length - 1} more) — ${dateStr}`;

@@ -110,12 +110,115 @@ function setTheme(t){
   applyTheme(t);
 }
 
+/* ─── v49.21: company time zone + server clock ───────────────────────────────
+   Every wall-clock read/write in the app goes through these helpers instead of the Date
+   object's local methods (getHours/setHours/toLocale… without a timeZone), so a phone's own
+   time-zone setting can't change what the app shows, how pay rules round, or which day/pay
+   period a punch lands in. Trigger: a Calgary employee's phone set to Winnipeg showed (and
+   computed) Winnipeg time. APP_TZ comes from pt_settings.app_timezone (admin setting).
+   nowDate() is "now" corrected by the server's clock, so a phone clock set wrong by hand
+   can't stamp a punch at the wrong moment either (see syncServerClock). */
+const DEFAULT_APP_TZ='America/Edmonton'; // Calgary — Mountain Time
+const APP_TZ_OPTIONS=[ // admin dropdown; value = IANA zone, label shown in settings + kiosk notice
+  ['America/Vancouver','Pacific Time (Vancouver)'],
+  ['America/Edmonton','Mountain Time (Calgary / Edmonton)'],
+  ['America/Regina','Saskatchewan (no daylight saving)'],
+  ['America/Winnipeg','Central Time (Winnipeg)'],
+  ['America/Toronto','Eastern Time (Toronto)'],
+  ['America/Halifax','Atlantic Time (Halifax)'],
+  ['America/St_Johns','Newfoundland Time (St. John\'s)']
+];
+let APP_TZ=DEFAULT_APP_TZ;
+let _clockSkewMs=0;   // server time minus device time; 0 unless the phone is off by ≥ CLOCK_SKEW_MIN_MS
+const CLOCK_SKEW_MIN_MS=60000;
+function isValidTz(tz){try{new Intl.DateTimeFormat('en-US',{timeZone:tz});return !!tz;}catch(e){return false;}}
+function setAppTz(tz){APP_TZ=isValidTz(tz)?tz:DEFAULT_APP_TZ;}
+function appTzLabel(tz){const o=APP_TZ_OPTIONS.find(x=>x[0]===(tz||APP_TZ));return o?o[1]:(tz||APP_TZ);}
+function nowDate(){return new Date(Date.now()+_clockSkewMs);}
+const _tzFmtCache={};
+function _tzFmt(tz){
+  return _tzFmtCache[tz]||(_tzFmtCache[tz]=new Intl.DateTimeFormat('en-US',{timeZone:tz,hourCycle:'h23',
+    year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'numeric',second:'numeric',weekday:'short'}));
+}
+const _TZ_DOW={Sun:0,Mon:1,Tue:2,Wed:3,Thu:4,Fri:5,Sat:6};
+// Wall-clock parts of an instant in APP_TZ: {y,mo(1-12),d,h(0-23),mi,s,ms,dow(0=Sun)}
+function zParts(d){
+  const t=d instanceof Date?d.getTime():+d;
+  const o={};
+  _tzFmt(APP_TZ).formatToParts(new Date(t)).forEach(p=>{o[p.type]=p.value;});
+  let h=+o.hour;if(h===24)h=0;
+  return {y:+o.year,mo:+o.month,d:+o.day,h,mi:+o.minute,s:+o.second,ms:((t%1000)+1000)%1000,dow:_TZ_DOW[o.weekday]};
+}
+// APP_TZ's UTC offset (ms, wall minus UTC) at instant t
+function _tzOffset(t){const p=zParts(t);return Date.UTC(p.y,p.mo-1,p.d,p.h,p.mi,p.s,p.ms)-t;}
+// Instant for a wall-clock time in APP_TZ. Out-of-range fields roll over like Date.UTC does
+// (minute 1440 → next day 00:00, day 0 → last day of previous month).
+function zMake(y,mo,d,h=0,mi=0,s=0,ms=0){
+  const g=Date.UTC(y,mo-1,d,h,mi,s,ms);
+  const o1=_tzOffset(g);
+  let t=g-o1;
+  const o2=_tzOffset(t);
+  if(o2!==o1)t=g-o2; // the guess straddled a DST change — re-solve with the offset in force at t
+  return new Date(t);
+}
+function zSetTime(d,h,mi,s=0,ms=0){const p=zParts(d);return zMake(p.y,p.mo,p.d,h,mi,s,ms);}
+function zAddDays(d,n){const p=zParts(d);return zMake(p.y,p.mo,p.d+n,p.h,p.mi,p.s,p.ms);}
+function zStartOfDay(d){return zSetTime(d,0,0,0,0);}
+function zEndOfDay(d){return zSetTime(d,23,59,59,999);}
+// Whole-day number in APP_TZ (DST-proof day arithmetic: subtract two of these)
+function zDayNum(d){const p=zParts(d);return Math.round(Date.UTC(p.y,p.mo-1,p.d)/86400000);}
+// 'YYYY-MM-DD' (date input) → start (or end) of that day in APP_TZ
+function zFromDateStr(s,endOfDay){
+  const m=/^(\d{4})-(\d{2})-(\d{2})/.exec(s||'');
+  if(!m)return null;
+  return endOfDay?zMake(+m[1],+m[2],+m[3],23,59,59,999):zMake(+m[1],+m[2],+m[3]);
+}
+// 'YYYY-MM-DDTHH:MM' (datetime-local input) → instant, read as APP_TZ wall time.
+// Invalid → Invalid Date (same as new Date('garbage')), so existing isNaN checks still work.
+function zFromInput(v){
+  const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(v||'');
+  if(!m)return new Date(NaN);
+  return zMake(+m[1],+m[2],+m[3],+m[4],+m[5]);
+}
+// Does the phone's own zone currently match APP_TZ? (compares offsets, so America/Denver on a
+// Calgary phone still counts as a match)
+function deviceTzMatches(){
+  const now=Date.now();
+  return -new Date(now).getTimezoneOffset()*60000===_tzOffset(now);
+}
+// Measure the phone's clock against the server's (the site's own HTTP Date header — same-origin,
+// so readable, no migration). Only corrects when the phone is off by a minute or more; smaller
+// drift is left alone. Silent on any failure (offline, file://): keeps the last known skew.
+let _clockSyncAt=0;
+async function syncServerClock(){
+  try{
+    if(!/^https?:$/.test(location.protocol))return;
+    const t0=Date.now();
+    const opts={method:'HEAD',cache:'no-store'};
+    if(typeof AbortSignal!=='undefined'&&AbortSignal.timeout)opts.signal=AbortSignal.timeout(4000);
+    const r=await fetch(location.pathname+'?_clk='+t0,opts);
+    const t1=Date.now();
+    if(t1-t0>5000)return; // too slow a round trip to trust
+    const hdr=r.headers.get('Date');
+    const server=hdr?Date.parse(hdr):NaN;
+    if(isNaN(server))return;
+    // The header is truncated to the second → +500ms; compare against the request midpoint.
+    const skew=server+500-(t0+t1)/2;
+    _clockSkewMs=Math.abs(skew)>=CLOCK_SKEW_MIN_MS?Math.round(skew):0;
+    _clockSyncAt=Date.now();
+    updateClock();
+  }catch(e){}
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='visible'&&Date.now()-_clockSyncAt>5*60000)syncServerClock();
+});
+
 /* ─── Date/time helpers ─── */
-function fmt(d){return d instanceof Date?d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'—'}
+function fmt(d){return d instanceof Date?d.toLocaleTimeString([],{timeZone:APP_TZ,hour:'2-digit',minute:'2-digit'}):'—'}
 // Full: "Tue, May 6 · 08:30 AM"
 function fmtFull(d){
   if(!(d instanceof Date))return '—';
-  const day=d.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'});
+  const day=d.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'});
   return `${day} · ${fmt(d)}`;
 }
 // Compact: "Tue May 6, 8:30 AM"
@@ -138,10 +241,11 @@ function parseNotifyEmails(raw){
 
 function fmtDt(d){
   if(!(d instanceof Date))return '—';
-  return d.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})+', '+fmt(d);
+  return d.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'})+', '+fmt(d);
 }
-function fmtDate(d){return d instanceof Date?d.toLocaleDateString([],{weekday:'long',month:'long',day:'numeric'}):'—'}
-function toLocal(d){if(!(d instanceof Date))return '';const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`}
+function fmtDate(d){return d instanceof Date?d.toLocaleDateString([],{timeZone:APP_TZ,weekday:'long',month:'long',day:'numeric'}):'—'}
+// v49.21: wall time in APP_TZ (feeds the datetime-local fields; zFromInput reads it back)
+function toLocal(d){if(!(d instanceof Date))return '';const p=n=>String(n).padStart(2,'0'),z=zParts(d);return `${z.y}-${p(z.mo)}-${p(z.d)}T${p(z.h)}:${p(z.mi)}`}
 /* v49.20: unambiguous date readout under every datetime-local field.
    The native input renders in the DEVICE locale (06/11/2026 is 6 Nov on a day-first phone but
    June 11 on a month-first one), so we spell the same value out as "Fri 6 Nov 2026 · 6:50 AM".
@@ -172,7 +276,8 @@ function setDtValue(id,v){
   const t=e.target;
   if(t&&t.type==='datetime-local'&&t.id)updateDtReadout(t.id);
 }));
-function toDateStr(d){if(!(d instanceof Date))return '';const p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`}
+// v49.21: calendar day in APP_TZ — also the day key for grouping punches by date
+function toDateStr(d){if(!(d instanceof Date))return '';const p=n=>String(n).padStart(2,'0'),z=zParts(d);return `${z.y}-${p(z.mo)}-${p(z.d)}`}
 
 /* ─── Pay-rule engine (v36.1) ──────────────────────────────────────────────
    Settings live in Supabase (`pt_settings` row, id=1) so every device agrees.
@@ -196,22 +301,22 @@ function applySettingsRow(r){
     submitNotifyEnabled:!!r.submit_notify_enabled,
     submitNotifyEmails:r.submit_notify_emails||''
   };
+  setAppTz(r.app_timezone); // v49.21 — missing/invalid (column not migrated yet) → Calgary
 }
 // Round a Date to the nearest interval using local clock minutes (7/8 breakpoint
-// for 15-min; same nearest-rule for 6/5). Timezone-safe — works on local time-of-day.
+// for 15-min; same nearest-rule for 6/5). v49.21: time-of-day in APP_TZ, not the phone's zone.
 function roundTime(d,intervalMin){
   if(!intervalMin||intervalMin<1)return d;
-  const r=new Date(d);
-  const total=r.getHours()*60+r.getMinutes()+r.getSeconds()/60;
+  const z=zParts(d);
+  const total=z.h*60+z.mi+z.s/60;
   const rounded=Math.round(total/intervalMin)*intervalMin;
-  r.setHours(0,rounded,0,0); // setHours normalizes minute overflow into hours/day
-  return r;
+  return zMake(z.y,z.mo,z.d,0,rounded); // minute overflow rolls into hours/next day
 }
 // Credit a clock-out up to the scheduled end if it falls inside the window before it.
 // Never clips a later punch-out (real overtime is paid). No credit for genuine early leaves.
 function applySchedEnd(inT,outT){
   const [eh,em]=(APP_SETTINGS.schedEndTime||'15:30').split(':').map(Number);
-  const sched=new Date(outT);sched.setHours(eh,em,0,0);
+  const sched=zSetTime(outT,eh,em);
   const winStart=new Date(sched.getTime()-(APP_SETTINGS.schedEndWindow||15)*60000);
   if(outT>=winStart&&outT<sched)return sched;
   return outT;
@@ -224,7 +329,8 @@ function applySchedEnd(inT,outT){
 function computeStartTimeOptions(punchIn){
   if(!APP_SETTINGS.schedStartEnabled)return null;
   const mins=hhmm=>{const[h,m]=hhmm.split(':').map(Number);return h*60+m;};
-  const punchMins=punchIn.getHours()*60+punchIn.getMinutes();
+  const pz=zParts(punchIn);
+  const punchMins=pz.h*60+pz.mi;
   const standard=APP_SETTINGS.schedStartTime||'07:00';
   const standardMins=mins(standard);
   if(punchMins>=standardMins)return null;
@@ -358,7 +464,7 @@ async function getAllStatusForPeriod(periodStart){
 async function setTimecardStage(empId,period,stage,jobsite){
   if(jobsite==null){console.warn('setTimecardStage called without a jobsite');return {ok:false,error:{message:'jobsite is required'}};}
   const ps=toDateStr(period.start),pe=toDateStr(period.end);
-  const nowIso=new Date().toISOString();
+  const nowIso=nowDate().toISOString();
   const row={
     employee_id:empId,period_start:ps,period_end:pe,jobsite,
     stage,updated_at:nowIso
@@ -420,7 +526,7 @@ async function saveEmployeeNote(empId,period,text){
     return {ok:true};
   }
   const {error}=await sb.from('pt_timecard_notes').upsert(
-    {employee_id:empId,period_start:ps,period_end:toDateStr(period.end),note,updated_at:new Date().toISOString()},
+    {employee_id:empId,period_start:ps,period_end:toDateStr(period.end),note,updated_at:nowDate().toISOString()},
     {onConflict:'employee_id,period_start'});
   if(error){console.warn('saveEmployeeNote error:',error.message);return {ok:false,error};}
   return {ok:true};
@@ -438,7 +544,7 @@ function noteBlockHtml(note,marginBottom){
 function pdfNoteLinesFor(doc,noteRows,empId,width){
   const mine=(noteRows||[]).filter(r=>String(r.employee_id)===String(empId));
   if(!mine.length)return [];
-  const fmtD=s=>new Date(s+'T00:00:00').toLocaleDateString([],{month:'short',day:'numeric'});
+  const fmtD=s=>zFromDateStr(s).toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'});
   const lines=[];
   doc.setFont('helvetica','normal');doc.setFontSize(7.5);
   mine.forEach(r=>{
@@ -631,10 +737,21 @@ function myTcDayHours(punches){
 }
 
 function updateClock(){
-  const now=new Date();
+  const now=nowDate();
   const el=document.getElementById('kiosk-time');const de=document.getElementById('kiosk-date');
   if(el)el.textContent=fmt(now);
   if(de)de.textContent=fmtDate(now);
+  // v49.21: tell the employee when their phone disagrees with the app, so a correct-looking
+  // app time next to a different phone time isn't confusing. Hidden when everything matches.
+  const tn=document.getElementById('kiosk-tz-note');
+  if(tn){
+    const msgs=[];
+    if(!deviceTzMatches())msgs.push(`Times shown in ${appTzLabel()} — your phone is set to a different time zone.`);
+    if(_clockSkewMs)msgs.push(`Your phone's clock is about ${Math.round(Math.abs(_clockSkewMs)/60000)} min ${_clockSkewMs>0?'behind':'ahead'} — the app is using the correct time.`);
+    const txt=msgs.join(' ');
+    if(tn.textContent!==txt)tn.textContent=txt;
+    tn.style.display=txt?'block':'none';
+  }
 }
 // Clock started after bootApp loads
 function startClock(){setInterval(updateClock,1000);updateClock();}
@@ -694,6 +811,9 @@ async function bootApp(){
       const {data:setData}=await sb.from('pt_settings').select('*').eq('id',1).maybeSingle();
       if(setData)applySettingsRow(setData);
     }catch(setErr){ console.warn('Settings load failed, using defaults:',setErr); }
+    // v49.21: measure the phone's clock against the server before anything uses "now"
+    // (auto clock-out check, clock-in). Capped at ~4 s; failure just leaves the phone's clock.
+    await syncServerClock();
 
     // Load open punches (no clock-out) into memory for live status
     setLoading('Loading active punches…');
@@ -749,7 +869,7 @@ function dbRowToEntry(r){
 
 /* ─── Auto clock-out: check open punches server-side ─── */
 async function checkAutoServer(){
-  const now=new Date();
+  const now=nowDate();
   const stale=timeLog.filter(e=>!e.out&&(now-e.in)/3600000>=AUTO_H);
   for(const e of stale){
     const autoOut=new Date(e.in.getTime()+AUTO_H*3600000);
@@ -894,7 +1014,7 @@ function refreshArchivePanel(){
     return;
   }
   list.innerHTML=ARCHIVED_JOBSITES.map((a,i)=>{
-    const archivedDate=a.archivedAt.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'});
+    const archivedDate=a.archivedAt.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'});
     return `<div style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:0.5px solid var(--bdr);border-radius:var(--radius);margin-bottom:7px;background:var(--bg3);opacity:0.9;">
       <div style="display:flex;align-items:center;gap:10px;">
         <span style="font-size:16px;">🗄</span>
@@ -1074,7 +1194,7 @@ function confirmRemoveJobsite(site){
 }
 
 async function doArchiveJobsite(site,punchCount){
-  const now=new Date();
+  const now=nowDate();
   const {error}=await sb.from('jobsites').update({archived:true,archived_at:now.toISOString()}).eq('name',site).eq('archived',false);
   if(error){showCustomAlert('Error','Could not archive jobsite: '+error.message);return}
   JOBSITES=JOBSITES.filter(j=>j!==site);
@@ -1167,7 +1287,7 @@ async function submitPin(){
       site=document.getElementById('kiosk-other-name').value.trim();
       if(!site){showNotif('!','Enter jobsite name','Please type the temporary jobsite name','#EF9F27');return}
     }
-    const now=new Date();
+    const now=nowDate();
     const entry={empId:emp.id,name:emp.name,dept:emp.dept,jobsite:site,in:now,out:null,activity:[],autoClocked:false};
     // Write to DB
     const {data,error}=await sb.from('punches').insert({
@@ -1219,7 +1339,7 @@ async function submitTimecardPin(){
   // up on the current-period screen in the meantime.
   if(myTcCatchupNeeded){
     const p=myTcCatchupPeriod;
-    const periodLabel=`${p.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${p.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    const periodLabel=`${p.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${p.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
     showCustomConfirm(
       'Unsubmitted timecard',
       `You have an unsubmitted timecard for ${periodLabel}. Review and submit it now?`,
@@ -1237,7 +1357,7 @@ async function openMyTimecard(emp,offset){
   document.getElementById('mytc-name').textContent=emp.name+'\u2019s Timecard';
   const from=myTcPeriod.start,to=myTcPeriod.end;
   document.getElementById('mytc-period').textContent=
-    `${isCatchup?'Reviewing last pay period':'Current pay period'}: ${from.toLocaleDateString([],{month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    `${isCatchup?'Reviewing last pay period':'Current pay period'}: ${from.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
   document.getElementById('mytc-list').innerHTML='<p style="text-align:center;color:var(--txt2);padding:20px;font-size:13px;">Loading…</p>';
   // v49.16: clear the notes box while the new period loads so a stale period's note never shows
   document.getElementById('mytc-notes-input').value='';
@@ -1340,7 +1460,7 @@ function canExportMyTimecard(punches,statusRows){
 }
 
 function myTcPdfFilename(empName,period){
-  const d=x=>x.toLocaleDateString('en-US',{month:'short',day:'numeric'}).replace(' ','-');
+  const d=x=>x.toLocaleDateString('en-US',{timeZone:APP_TZ,month:'short',day:'numeric'}).replace(' ','-');
   const safe=String(empName||'').replace(/[^A-Za-z0-9]+/g,'_').replace(/^_+|_+$/g,'')||'Employee';
   return `PanoramaTrack_Timecard_${safe}_${d(period.start)}_to_${d(period.end)}.pdf`;
 }
@@ -1355,7 +1475,7 @@ function myTcPendingWaiveInfo(punches){
   (punches||[]).forEach(p=>{
     if(!p.out||p.estimatedOut||!isPendingWaive(p))return;
     count++;
-    keys.add(adjustedTimes(p).in.toDateString()+'|'+(p.jobsite||'—'));
+    keys.add(toDateStr(adjustedTimes(p).in)+'|'+(p.jobsite||'—'));
   });
   return {keys,count};
 }
@@ -1373,7 +1493,7 @@ function renderEmployeeTimecardPdf(doc,o){
   const COL_WIDTHS=[COL.date,COL.site,COL.in,COL.out,COL.hrs,COL.task];
   const colLabels=['DATE','JOBSITE','CLOCK IN','CLOCK OUT','HOURS','TASK CODE'];
   const ROW_H=6.5,lineH=4,FN_LINE_H=3.6;
-  const fmtTime=d=>d instanceof Date?d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'—';
+  const fmtTime=d=>d instanceof Date?d.toLocaleTimeString([],{timeZone:APP_TZ,hour:'2-digit',minute:'2-digit'}):'—';
   const rows=o.rows;
 
   // Footnotes, wrapped to the page width up front so their height can be reserved before the
@@ -1454,8 +1574,8 @@ function renderEmployeeTimecardPdf(doc,o){
     let rx=ML;COL_WIDTHS.forEach(w=>{rx+=w;if(rx<ML+CW)doc.line(rx,y,rx,y+rH);});
     doc.rect(ML,y,CW,rH);
 
-    const pending=o.pendingKeys.has(r.date.toDateString()+'|'+r.jobsite);
-    const dateStr=r.date.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})+(pending?' *':'');
+    const pending=o.pendingKeys.has(toDateStr(r.date)+'|'+r.jobsite);
+    const dateStr=r.date.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'})+(pending?' *':'');
     const outStr=r.clockOut?(fmtTime(r.clockOut)+(r.hasEstimated?' (est.)':'')):'—';
     const hrsStr=r.hrs>0?r.hrs.toFixed(2):'—';
     totalHrs+=r.hrs;
@@ -1574,11 +1694,11 @@ async function exportMyTimecard(){
     (ALL_ACTIVITIES||ACTIVITIES||[]).forEach(a=>{if(a.code)actCodeMap[a.name]=a.code;});
     const formatTask=n=>actCodeMap[n]?`${actCodeMap[n]} (${n})`:n;
 
-    const fmtLong=d=>d.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'});
+    const fmtLong=d=>d.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'});
     const submittedAts=statusRows.map(r=>r.emp_submitted_at).filter(Boolean).map(s=>new Date(s)).filter(d=>!isNaN(d));
     const submittedStr=submittedAts.length?fmtLong(new Date(Math.max(...submittedAts.map(d=>d.getTime())))):'';
-    const now=new Date();
-    const generatedStr=`${fmtLong(now)} ${now.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}`;
+    const now=nowDate();
+    const generatedStr=`${fmtLong(now)} ${now.toLocaleTimeString([],{timeZone:APP_TZ,hour:'numeric',minute:'2-digit'})}`;
 
     const {jsPDF}=window.jspdf;
     const doc=new jsPDF({orientation:'portrait',unit:'mm',format:'letter'});
@@ -1682,7 +1802,7 @@ function renderMyTcPeriodBar(){
   }
   if(myTcCatchupNeeded&&myTcCatchupPeriod){
     const p=myTcCatchupPeriod;
-    const label=`${p.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${p.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    const label=`${p.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${p.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
     bar.innerHTML=`<div onclick="switchMyTcPeriod(1)" style="cursor:pointer;background:var(--amber-l);border:0.5px solid var(--amber);border-radius:var(--radius);padding:10px 12px;">
         <span style="font-size:12px;font-weight:600;color:var(--amber);">⚠️ Unsubmitted timecard for ${label}</span>
         <div style="font-size:11px;color:var(--amber);margin-top:2px;">Tap to review and submit</div>
@@ -1797,7 +1917,7 @@ async function submitMyTimecard(){
     return;
   }
   const proceedToSubmit=()=>{
-  const beforeEnd=new Date()<myTcPeriod.end;
+  const beforeEnd=nowDate()<myTcPeriod.end;
   const doSubmit=async()=>{
     if(myTcBusy)return;
     myTcBusy=true;
@@ -1815,7 +1935,7 @@ async function submitMyTimecard(){
     // notify the office the same as any other "send to office" action. Regular employees
     // (targetStage===TC_STAGE.EMP) never reach sup_submitted here, so they never notify.
     if(isSupEmp){
-      const periodLabel=`${myTcPeriod.start.toLocaleDateString([],{month:'short',day:'numeric'})} \u2013 ${myTcPeriod.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+      const periodLabel=`${myTcPeriod.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} \u2013 ${myTcPeriod.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
       notifySubmission(openJobsites.map(js=>({employeeName:myTcEmp.name,jobsite:js})),myTcEmp.name,periodLabel);
     }
     const wasCatchup=myTcPeriodOffset===1;
@@ -1854,8 +1974,8 @@ async function submitMyTimecard(){
         const timeVal=estimates[p.dbId];
         if(!p.dbId||!timeVal)return;
         const [h,m]=timeVal.split(':').map(Number);
-        const estOut=new Date(p.in);estOut.setHours(h,m,0,0);
-        if(estOut<=p.in)estOut.setDate(estOut.getDate()+1); // overnight edge, same as the PDF flow
+        let estOut=zSetTime(p.in,h,m);
+        if(estOut<=p.in)estOut=zAddDays(estOut,1); // overnight edge, same as the PDF flow
         const {error}=await sb.from('punches').update({estimated_clock_out:estOut.toISOString()}).eq('id',p.dbId);
         if(!error)p.employeeEstimatedOut=estOut; // keep the in-memory copy in sync
       }));
@@ -1936,7 +2056,7 @@ function renderMyTcList(){
     if(lunchMin>=1)totalParts.push(`−${lunchMin}m lunch`);
     if(anyOpen)totalParts.push('still open');
     const header=`<div style="display:flex;justify-content:space-between;align-items:baseline;margin:${gi===0?'0':'18px'} 0 8px;padding-bottom:4px;border-bottom:0.5px solid var(--bdr2);">
-      <span style="font-size:12px;font-weight:600;color:var(--txt2);">${g.date.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'})}</span>
+      <span style="font-size:12px;font-weight:600;color:var(--txt2);">${g.date.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'})}</span>
       <span style="font-size:12px;font-weight:700;color:var(--txt);">${totalParts.join(' · ')}</span>
     </div>`;
     const cards=g.entries.map(e=>{
@@ -2050,8 +2170,8 @@ async function saveMyTcEdit(){
   const inV=document.getElementById('mytc-edit-in').value;
   const outV=document.getElementById('mytc-edit-out').value;
   if(!inV){err.textContent='Clock in time is required.';return}
-  const newIn=new Date(inV);
-  const newOut=outV?new Date(outV):null;
+  const newIn=zFromInput(inV);
+  const newOut=outV?zFromInput(outV):null;
   if(newOut&&newOut<=newIn){err.textContent='Clock out must be after clock in.';return}
   // Guardrail: stays within whichever period is currently in view (current, or last-period catch-up)
   const periodLabel=myTcPeriodOffset===1?'the last':'the current';
@@ -2207,7 +2327,7 @@ function closeClockoutTimeModal(){
 
 async function confirmClockOut(){
   if(selectedActs.size===0){document.getElementById('activity-error').textContent='Please select at least one activity.';return}
-  const now=new Date();
+  const now=nowDate();
   const entry=pendingClockOut.entry;
   const name=pendingClockOut.emp.name;
   entry.out=now;entry.activity=[...selectedActs];
@@ -2245,7 +2365,7 @@ function cancelClockOut(){pendingClockOut=null;showScreen('screen-kiosk')}
    into the safety reminder, preserving the existing post-clock-in flow order. */
 function fmtHHMM(hhmm){
   const [h,m]=hhmm.split(':').map(Number);
-  const d=new Date();d.setHours(h,m,0,0);
+  const d=zSetTime(nowDate(),h,m);
   return fmt(d);
 }
 let _startTimeCtx=null;
@@ -2260,7 +2380,7 @@ async function selectStartTime(hhmm){
   if(!_startTimeCtx)return;
   const {entry,site}=_startTimeCtx;
   const [h,m]=hhmm.split(':').map(Number);
-  const declared=new Date(entry.in);declared.setHours(h,m,0,0);
+  const declared=zSetTime(entry.in,h,m);
   entry.declaredStart=declared;
   if(entry.dbId){
     // Non-fatal if this fails — the employee has already made their choice and shouldn't be
@@ -2293,7 +2413,7 @@ async function selectStartTimeFix(hhmm){
   if(!_startFixCtx)return;
   const {entry,onDone}=_startFixCtx;
   const [h,m]=hhmm.split(':').map(Number);
-  const declared=new Date(entry.in);declared.setHours(h,m,0,0);
+  const declared=zSetTime(entry.in,h,m);
   if(entry.dbId){
     const {error}=await sb.from('punches').update({declared_start_time:declared.toISOString()}).eq('id',entry.dbId);
     if(error){showCustomAlert('Could not save',error.message);return;}
@@ -2382,7 +2502,7 @@ function switchSupTab(tab){
 
 /* elapsed helper */
 function elapsed(entry){
-  const ms=new Date()-entry.in;
+  const ms=nowDate()-entry.in;
   return `${Math.floor(ms/3600000)}h ${Math.floor((ms%3600000)/60000)}m`;
 }
 
@@ -2392,9 +2512,9 @@ async function refreshSupLive(){
   const sites=activeSup.jobsites||[];
   const siteLogs=timeLog.filter(l=>sites.includes(l.jobsite));
   const active=siteLogs.filter(l=>!l.out);
-  const todayStart=new Date();todayStart.setHours(0,0,0,0);
-  const yestStart=new Date(todayStart);yestStart.setDate(yestStart.getDate()-1);
-  const yestEnd=new Date(todayStart);yestEnd.setMilliseconds(-1);
+  const todayStart=zStartOfDay(nowDate());
+  const yestStart=zAddDays(todayStart,-1);
+  const yestEnd=new Date(todayStart.getTime()-1);
   document.getElementById('s-stat-in').textContent=active.length;
   const yestEmps=new Set(siteLogs.filter(l=>l.in>=yestStart&&l.in<=yestEnd).map(l=>l.empId));
   document.getElementById('s-stat-total').textContent=yestEmps.size;
@@ -2419,38 +2539,25 @@ async function refreshSupLive(){
 /* ─── Pay period calculator ───
    Anchor: period ending Sun May 17 2026 → period start Mon May 4 2026
    Every period = 14 days, Mon–Sun ─── */
-const PERIOD_ANCHOR_END=new Date(2026,4,17,23,59,59,999); // May 17 2026
+// v49.21: worked in whole calendar days in APP_TZ (was device-local ms), so every phone agrees on
+// when a period starts/ends regardless of its own zone, and DST can't nudge a boundary.
+const PERIOD_ANCHOR_END_DAY=Math.round(Date.UTC(2026,4,17)/86400000); // Sun May 17 2026
 
 function getPeriodByOffset(offset){
   // offset 0 = current period, 1 = last (most recent completed), 2 = two periods ago
-  const anchorEnd=PERIOD_ANCHOR_END;
-  const now=new Date();
-  // How many complete periods since anchor?
-  const msSinceAnchor=now-anchorEnd;
-  const periodsSinceAnchor=Math.floor(msSinceAnchor/(14*24*3600*1000));
-  // Period index: 0 = current in-progress period
-  // current period start = anchorEnd + (periodsSinceAnchor)*14days + 1ms
-  // current period end   = anchorEnd + (periodsSinceAnchor+1)*14days
-  const MS14=14*24*3600*1000;
-  let periodEnd,periodStart;
-  if(msSinceAnchor<0){
-    // We are still in or before the anchor period
-    periodEnd=new Date(anchorEnd);
-    periodStart=new Date(anchorEnd.getTime()-MS14+1000);
-  } else {
-    periodEnd=new Date(anchorEnd.getTime()+(periodsSinceAnchor+1)*MS14);
-    periodStart=new Date(periodEnd.getTime()-MS14+1000);
-  }
-  // apply offset backwards
-  const start=new Date(periodStart.getTime()-offset*MS14);
-  const end=new Date(periodEnd.getTime()-offset*MS14);
-  end.setHours(23,59,59,999);
-  start.setHours(0,0,0,0);
-  return {start,end};
+  const today=zDayNum(nowDate());
+  // End day of the current period: the anchor itself while we're still in/before it, else the
+  // next 14-day mark at or after today.
+  const curEnd=today<=PERIOD_ANCHOR_END_DAY?PERIOD_ANCHOR_END_DAY
+    :PERIOD_ANCHOR_END_DAY+14*Math.ceil((today-PERIOD_ANCHOR_END_DAY)/14);
+  const endDay=curEnd-14*offset,startDay=endDay-13;
+  const ymd=dn=>{const u=new Date(dn*86400000);return [u.getUTCFullYear(),u.getUTCMonth()+1,u.getUTCDate()];};
+  const [sy,sm,sd]=ymd(startDay),[ey,em,ed]=ymd(endDay);
+  return {start:zMake(sy,sm,sd),end:zMake(ey,em,ed,23,59,59,999)};
 }
 
 function isCompleted(period){
-  return period.end<new Date();
+  return period.end<nowDate();
 }
 
 /* ─── Supervisor: Log period selection ─── */
@@ -2465,8 +2572,8 @@ function initLogDates(){
   // period's timecards at this supervisor's sites haven't been sent to the office yet —
   // that's the period they're actually closing out, and "Current" is nearly empty.
   const cur=getPeriodByOffset(0);
-  const cutoff=new Date(cur.start);cutoff.setDate(cutoff.getDate()+SUP_LAST_DEFAULT_DAYS);
-  if(new Date()>=cutoff||!activeSup)return;
+  const cutoff=zAddDays(cur.start,SUP_LAST_DEFAULT_DAYS);
+  if(nowDate()>=cutoff||!activeSup)return;
   const seq=_supPeriodSetSeq;
   supLastPeriodUnsent(activeSup.jobsites||[]).then(pending=>{
     if(!pending.length||seq!==_supPeriodSetSeq||_supPeriodMode!=='current')return;
@@ -2511,34 +2618,34 @@ function setSupPeriod(mode){
     if(btn)btn.style.color=m===mode?'var(--blue-d)':'';
   });
 
-  const now=new Date();
+  const now=nowDate();
   let from,to,exportable=false,label='';
 
   if(mode==='today'){
-    from=new Date(now);from.setHours(0,0,0,0);
-    to=new Date(now);to.setHours(23,59,59,999);
+    from=zStartOfDay(now);
+    to=zEndOfDay(now);
     label=fmtDate(now);
     exportable=false;
   } else if(mode==='yesterday'){
-    const y=new Date(now);y.setDate(y.getDate()-1);
-    from=new Date(y);from.setHours(0,0,0,0);
-    to=new Date(y);to.setHours(23,59,59,999);
+    const y=zAddDays(now,-1);
+    from=zStartOfDay(y);
+    to=zEndOfDay(y);
     label=fmtDate(y);
     exportable=false;
   } else if(mode==='current'){
     const p=getPeriodByOffset(0);
     from=p.start;to=p.end;
-    label=`${from.toLocaleDateString([],{month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    label=`${from.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
     exportable=false;
   } else if(mode==='last'){
     const p=getPeriodByOffset(1);
     from=p.start;to=p.end;
-    label=`${from.toLocaleDateString([],{month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    label=`${from.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
     exportable=isCompleted(p);
   } else if(mode==='prev2'){
     const p=getPeriodByOffset(2);
     from=p.start;to=p.end;
-    label=`${from.toLocaleDateString([],{month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    label=`${from.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${to.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
     exportable=isCompleted(p);
   }
 
@@ -2569,7 +2676,7 @@ function setSupPeriod(mode){
   const submitLabel=document.getElementById('s-submit-period-label');
   if(submitLabel){
     const sp=(mode==='last')?getPeriodByOffset(1):(mode==='prev2')?getPeriodByOffset(2):getPeriodByOffset(0);
-    submitLabel.textContent=`${sp.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${sp.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    submitLabel.textContent=`${sp.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${sp.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
   }
   // Store period info for export
   exportRange={...exportRange,from,to,periodMode:mode};
@@ -2634,8 +2741,8 @@ async function refreshSupLog(){
     const fromV=document.getElementById('s-log-from').value;
     const toV=document.getElementById('s-log-to').value;
     let from=null,to=null;
-    if(fromV){const[fy,fm,fd]=fromV.split('-').map(Number);from=new Date(fy,fm-1,fd,0,0,0,0);}
-    if(toV){const[ty,tm,td]=toV.split('-').map(Number);to=new Date(ty,tm-1,td,23,59,59,999);}
+    if(fromV){const[fy,fm,fd]=fromV.split('-').map(Number);from=zMake(fy,fm,fd);}
+    if(toV){const[ty,tm,td]=toV.split('-').map(Number);to=zMake(ty,tm,td,23,59,59,999);}
 
     // Two-step query: find employees with any punch at supervisor's sites, then get ALL their punches
     let siteQuery=sb.from('punches').select('employee_id').in('jobsite',sites);
@@ -2846,7 +2953,7 @@ async function submitSiteToOffice(){
   const sites=activeSup.jobsites||[];
   if(!sites.length){showCustomAlert('No jobsites','You have no assigned jobsites to submit.');return;}
   const period=supStatusPeriod();
-  const periodLabel=`${period.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+  const periodLabel=`${period.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
 
   // Roster = every employee with a punch at this supervisor's sites in the viewed period.
   const {data:siteData,error:siteErr}=await sb.from('punches')
@@ -3005,7 +3112,7 @@ async function supSendEmployeeToOffice(empId,empName){
   if(!activeSup)return;
   const sites=activeSup.jobsites||[];
   const period=supStatusPeriod();
-  const periodLabel=`${period.start.toLocaleDateString([],{month:'short',day:'numeric'})} \u2013 ${period.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+  const periodLabel=`${period.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} \u2013 ${period.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
   const statusMap=await getAllStatusForPeriod(period.start);
   const allRows=statusMap[empId]||[];
   const sendable=allRows.filter(r=>sites.includes(r.jobsite)&&r.stage===TC_STAGE.EMP);
@@ -3077,7 +3184,7 @@ async function forceSubmitEmployee(empId,empName,skipLastPeriodCheck){
     const last=getPeriodByOffset(1);
     const pending=(await supLastPeriodUnsent(sites,empId)).filter(p=>p.stage===TC_STAGE.OPEN);
     if(pending.length){
-      const fmtP=p=>`${p.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${p.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+      const fmtP=p=>`${p.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${p.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
       showCustomConfirm(
         `Force submit the current period?`,
         `You're viewing the current pay period (${fmtP(period)}), but ${empName} still hasn't submitted last period (${fmtP(last)}). To submit last period, cancel and switch the log to "Last" first.`,
@@ -3087,7 +3194,7 @@ async function forceSubmitEmployee(empId,empName,skipLastPeriodCheck){
       return;
     }
   }
-  const periodLabel=`${period.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+  const periodLabel=`${period.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
 
   // Fresh punches for this employee at the supervisor's sites, within the status period.
   const {data,error}=await sb.from('punches').select('*')
@@ -3132,8 +3239,8 @@ async function forceSubmitEmployee(empId,empName,skipLastPeriodCheck){
         const timeVal=estimates[p.dbId];
         if(!p.dbId||!timeVal)return;
         const [h,m]=timeVal.split(':').map(Number);
-        const estOut=new Date(p.in);estOut.setHours(h,m,0,0);
-        if(estOut<=p.in)estOut.setDate(estOut.getDate()+1); // overnight edge
+        let estOut=zSetTime(p.in,h,m);
+        if(estOut<=p.in)estOut=zAddDays(estOut,1); // overnight edge
         const {error}=await sb.from('punches').update({estimated_clock_out:estOut.toISOString()}).eq('id',p.dbId);
         if(!error)p.employeeEstimatedOut=estOut;
       }));
@@ -3187,6 +3294,13 @@ function toggleEmpCard(id){
 
 /* ─── Master: Settings (pay rules, v36.1) ─── */
 function refreshSettingsPanel(){
+  // v49.21: company time zone dropdown (keeps an unlisted stored zone selectable)
+  const tzSel=document.getElementById('set-app-tz');
+  if(tzSel){
+    const opts=APP_TZ_OPTIONS.some(o=>o[0]===APP_TZ)?APP_TZ_OPTIONS:[...APP_TZ_OPTIONS,[APP_TZ,APP_TZ]];
+    tzSel.innerHTML=opts.map(([v,l])=>`<option value="${v}">${l}</option>`).join('');
+    tzSel.value=APP_TZ;
+  }
   document.getElementById('set-rounding-enabled').checked=APP_SETTINGS.roundingEnabled;
   document.getElementById('set-rounding-minutes').value=String(APP_SETTINGS.roundingMinutes||15);
   document.getElementById('set-sched-enabled').checked=APP_SETTINGS.schedEndEnabled;
@@ -3238,14 +3352,28 @@ async function saveSettings(){
     lunch_threshold_hours:lunchThreshold,
     submit_notify_enabled:notifyEnabled,
     submit_notify_emails:notifyEmails.join(', '),
-    updated_at:new Date().toISOString()
+    app_timezone:(()=>{const v=(document.getElementById('set-app-tz')||{}).value;return isValidTz(v)?v:APP_TZ;})(),
+    updated_at:nowDate().toISOString()
   };
   msg.style.color='var(--txt2)';msg.textContent='Saving…';
-  const {error}=await sb.from('pt_settings').upsert(row,{onConflict:'id'});
+  let {error}=await sb.from('pt_settings').upsert(row,{onConflict:'id'});
+  // v49.21: until migration_app_timezone.sql is run the column doesn't exist — save the pay rules
+  // anyway (without the zone) rather than blocking every settings change.
+  let tzNotSaved=false;
+  if(error&&/app_timezone/i.test(error.message||'')){
+    const {app_timezone,...rest}=row;
+    ({error}=await sb.from('pt_settings').upsert(rest,{onConflict:'id'}));
+    tzNotSaved=!error;
+  }
   if(error){msg.style.color='var(--red)';msg.textContent='Could not save: '+error.message;return}
-  applySettingsRow(row);            // update this device immediately
+  applySettingsRow(tzNotSaved?{...row,app_timezone:APP_TZ}:row); // update this device immediately
+  updateClock();
   document.getElementById('set-notify-emails').value=APP_SETTINGS.submitNotifyEmails; // reflect cleaned list
-  if(notifyEnabled&&notifyInvalid.length){
+  if(tzNotSaved){
+    refreshSettingsPanel(); // snap the dropdown back to the zone actually in use (also clears msg)
+    msg.style.color='var(--amber)';
+    msg.textContent='Pay rules saved, but the time zone was not — run migration_app_timezone.sql in Supabase first.';
+  } else if(notifyEnabled&&notifyInvalid.length){
     msg.style.color='var(--amber)';
     msg.textContent=`Saved, but didn't look like valid email address${notifyInvalid.length!==1?'es':''} and ${notifyInvalid.length!==1?'were':'was'} dropped: ${notifyInvalid.join(', ')}`;
   } else {
@@ -3719,15 +3847,15 @@ function setMasterPeriod(mode){
     const btn=document.getElementById('mpbtn-'+m);
     if(btn){btn.style.fontWeight=m===mode?'700':'500';btn.style.background=m===mode?'var(--blue-l)':'';btn.style.color=m===mode?'var(--blue-d)':'';}
   });
-  const now=new Date();
+  const now=nowDate();
   let from,to;
   if(mode==='today'){
-    from=new Date(now);from.setHours(0,0,0,0);
-    to=new Date(now);to.setHours(23,59,59,999);
+    from=zStartOfDay(now);
+    to=zEndOfDay(now);
   } else if(mode==='yesterday'){
-    const y=new Date(now);y.setDate(y.getDate()-1);
-    from=new Date(y);from.setHours(0,0,0,0);
-    to=new Date(y);to.setHours(23,59,59,999);
+    const y=zAddDays(now,-1);
+    from=zStartOfDay(y);
+    to=zEndOfDay(y);
   } else if(mode==='current'){
     const p=getPeriodByOffset(0);from=p.start;to=p.end;
   } else if(mode==='last'){
@@ -3748,8 +3876,8 @@ async function getMasterLogFiltered(){
   const empF=document.getElementById('m-filter-emp').value;
   const flagF=document.getElementById('m-filter-flags').value;
   let from=null,to=null;
-  if(fromV){const[fy,fm,fd]=fromV.split('-').map(Number);from=new Date(fy,fm-1,fd,0,0,0,0);}
-  if(toV){const[ty,tm,td]=toV.split('-').map(Number);to=new Date(ty,tm-1,td,23,59,59,999);}
+  if(fromV){const[fy,fm,fd]=fromV.split('-').map(Number);from=zMake(fy,fm,fd);}
+  if(toV){const[ty,tm,td]=toV.split('-').map(Number);to=zMake(ty,tm,td,23,59,59,999);}
   // v47.8: never issue a fully unbounded punches query. A missing "to" is fine (naturally capped
   // by "no punches exist in the future"), but a missing "from" — e.g. someone manually clears the
   // date field's native browser control — would otherwise fetch the entire table every time this
@@ -3757,8 +3885,8 @@ async function getMasterLogFiltered(){
   // back into the visible fields so the report honestly reflects what's actually being queried,
   // instead of showing blank dates while silently limiting results.
   if(!from){
-    const base=to||new Date();
-    from=new Date(base);from.setFullYear(from.getFullYear()-1);from.setHours(0,0,0,0);
+    const base=to||nowDate();
+    {const bz=zParts(base);from=zMake(bz.y-1,bz.mo,bz.d);}
     document.getElementById('m-log-from').value=toDateStr(from);
     if(!to){document.getElementById('m-log-to').value=toDateStr(base);}
   }
@@ -3916,10 +4044,10 @@ async function doMasterExcelZip(){
   // ── Pay-period bounds (drive week split + filenames) ──
   const fromV=document.getElementById('m-log-from').value;
   const toV=document.getElementById('m-log-to').value;
-  const periodStart=fromV?new Date(fromV+'T00:00:00'):new Date(Math.min(...logs.map(l=>l.in.getTime())));
+  const periodStart=fromV?zFromDateStr(fromV):new Date(Math.min(...logs.map(l=>l.in.getTime())));
   const periodEndStr=toV||toDateStr(new Date(Math.max(...logs.map(l=>l.in.getTime()))));
-  const startMidnight=new Date(periodStart.getFullYear(),periodStart.getMonth(),periodStart.getDate()).getTime();
-  const h3Str=periodStart.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'});
+  const startDayNum=zDayNum(periodStart); // v49.21: APP_TZ day numbers (also DST-proof)
+  const h3Str=periodStart.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'});
 
   // ── Activity name → numeric code map ──
   const codeMap={};(ALL_ACTIVITIES||ACTIVITIES||[]).forEach(a=>{if(a.code)codeMap[a.name]=a.code;});
@@ -3954,8 +4082,7 @@ async function doMasterExcelZip(){
   const sorted=[...logs].sort((a,b)=>a.in-b.in);
   const emps={};const overflowWarn=[];const multiCodeWarn=[];const outsideWarn=[];const overlapWarn=[];
   sorted.forEach(l=>{
-    const dayMidnight=new Date(l.in.getFullYear(),l.in.getMonth(),l.in.getDate()).getTime();
-    const dayDiff=Math.floor((dayMidnight-startMidnight)/86400000);
+    const dayDiff=zDayNum(l.in)-startDayNum;
     const week=dayDiff<7?0:1;
     if(dayDiff<0||dayDiff>13){outsideWarn.push(l.name);return;} // outside the 14-day grid
     const ph=paidHours(l);if(!ph||ph<=0)return;
@@ -3964,7 +4091,7 @@ async function doMasterExcelZip(){
     const W=e.weeks[week];
     if(!W.sites[site]){W.sites[site]={};W.order.push(site);}
     const dk=toDateStr(l.in);
-    const cell=W.sites[site][dk]||(W.sites[site][dk]={dow:l.in.getDay(),hours:0,codes:[]});
+    const cell=W.sites[site][dk]||(W.sites[site][dk]={dow:zParts(l.in).dow,hours:0,codes:[]});
     cell.hours+=ph;
     if(overlapKeys.has(`${l.empId}|${l.jobsite||''}|${dk}`))overlapWarn.push(l.name);
     (l.activity||[]).forEach(name=>{const c=_xlNumericCode(name,codeMap);if(c!=null&&!cell.codes.includes(c))cell.codes.push(c);});
@@ -4075,7 +4202,7 @@ function consolidatePunchesByDay(punches){
   const buckets={};
   punches.forEach(p=>{
     const at=adjustedTimes(p);
-    const dayKey=p.in.toDateString()+'|'+(p.jobsite||'');
+    const dayKey=toDateStr(p.in)+'|'+(p.jobsite||'');
     (buckets[dayKey]=buckets[dayKey]||[]).push({p,in:at.in,out:at.out});
   });
   const rows=[];
@@ -4126,15 +4253,15 @@ async function generateMasterPDF(){
   if(!logs.length){showCustomAlert('No data','No punch records to export.');return}
 
   // ── Helpers ──
-  const fmtTime=d=>d instanceof Date?d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'—';
+  const fmtTime=d=>d instanceof Date?d.toLocaleTimeString([],{timeZone:APP_TZ,hour:'2-digit',minute:'2-digit'}):'—';
   const fromV=document.getElementById('m-log-from').value;
   const toV=document.getElementById('m-log-to').value;
   // v49.16: employee notes overlapping this report range, printed on each employee's timecard.
   // (This function became async for the fetch — its only caller is the format-picker button,
   // which ignores the return value. A failed fetch just means no notes.)
   const noteRows=await getNotesForRange(fromV,toV);
-  const periodFrom=fromV?new Date(fromV+'T00:00:00').toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'}):'';
-  const periodTo=toV?new Date(toV+'T00:00:00').toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'}):'';
+  const periodFrom=fromV?zFromDateStr(fromV).toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'}):'';
+  const periodTo=toV?zFromDateStr(toV).toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'}):'';
 
   // ── Activity code lookup ──
   const actCodeMap={};
@@ -4278,7 +4405,7 @@ async function generateMasterPDF(){
         let rx=ML;COL_WIDTHS.forEach(w=>{rx+=w;if(rx<ML+CW)doc.line(rx,y,rx,y+rH);});
         doc.rect(ML,y,CW,rH);
 
-        const dateStr=r.date.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'});
+        const dateStr=r.date.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'});
         const inStr=fmtTime(r.clockIn);
         const outStr=r.clockOut?(fmtTime(r.clockOut)+(r.hasEstimated?' (est.)':'')):'—';
         const hrsStr=r.hrs>0?r.hrs.toFixed(2):'—';
@@ -4347,7 +4474,7 @@ async function generateMasterPDF(){
   });
 
   // ── Save ──
-  const now=new Date();
+  const now=nowDate();
   doc.save(`PanoramaTrack_MasterReport_${toDateStr(now)}.pdf`);
   closeMasterFormatModal();
   showNotif('✓','PDF generated',`${empIds.length} time card${empIds.length!==1?'s':''} downloaded`,'#1D9E75',3500);
@@ -4430,24 +4557,20 @@ function openAddPunchModal(ctx){
    as whatever's currently in the Clock-in field — correct for fixing a past
    auto-clock, not just today's. */
 function quickSetAddTime(fieldId,dayWord,hh,mm){
-  const base=new Date();
-  if(dayWord==='yesterday')base.setDate(base.getDate()-1);
-  base.setHours(hh,mm,0,0);
+  const base=zSetTime(dayWord==='yesterday'?zAddDays(nowDate(),-1):nowDate(),hh,mm);
   setDtValue(fieldId,toLocal(base));
 }
 function quickSetEditOut(hh,mm){
   const inV=document.getElementById('edit-in').value;
-  const base=inV?new Date(inV):(_editEntry&&_editEntry.in instanceof Date?new Date(_editEntry.in):new Date());
-  base.setHours(hh,mm,0,0);
-  setDtValue('edit-out',toLocal(base));
+  const base=inV?zFromInput(inV):(_editEntry&&_editEntry.in instanceof Date?new Date(_editEntry.in):nowDate());
+  setDtValue('edit-out',toLocal(zSetTime(base,hh,mm)));
 }
 /* v47.0: My Timecard edit modal's clock-out quick-set — same logic as quickSetEditOut
    but reads/writes the mytc-edit-in / mytc-edit-out fields. */
 function quickSetMyTcEditOut(hh,mm){
   const inV=document.getElementById('mytc-edit-in').value;
-  const base=inV?new Date(inV):(myTcEditingDbId?(() => {const e=myTcPunches.find(p=>String(p.dbId)===String(myTcEditingDbId));return e&&e.in instanceof Date?new Date(e.in):new Date();})():new Date());
-  base.setHours(hh,mm,0,0);
-  setDtValue('mytc-edit-out',toLocal(base));
+  const base=inV?zFromInput(inV):(myTcEditingDbId?(() => {const e=myTcPunches.find(p=>String(p.dbId)===String(myTcEditingDbId));return e&&e.in instanceof Date?new Date(e.in):nowDate();})():nowDate());
+  setDtValue('mytc-edit-out',toLocal(zSetTime(base,hh,mm)));
 }
 /* ─── Lunch waive decision in edit modal (v42.0) ───
    _editWaiveDecision: the pending decision to write on save.
@@ -4533,7 +4656,7 @@ async function saveEdit(){
     if(!emp){err.textContent='Employee not found — reopen and try again.';return}
     const aInV=document.getElementById('edit-in').value;const aOutV=document.getElementById('edit-out').value;
     if(!aInV){err.textContent='Clock in time is required.';return}
-    const aIn=new Date(aInV);const aOut=aOutV?new Date(aOutV):null;
+    const aIn=zFromInput(aInV);const aOut=aOutV?zFromInput(aOutV):null;
     if(aOut&&aOut<=aIn){err.textContent='Clock out must be after clock in.';return}
     const aSite=document.getElementById('edit-jobsite').value;
     const aActs=[...editActs];
@@ -4555,7 +4678,7 @@ async function saveEdit(){
   }
   const inV=document.getElementById('edit-in').value;const outV=document.getElementById('edit-out').value;
   if(!inV){err.textContent='Clock in time is required.';return}
-  const newIn=new Date(inV);const newOut=outV?new Date(outV):null;
+  const newIn=zFromInput(inV);const newOut=outV?zFromInput(outV):null;
   if(newOut&&newOut<=newIn){err.textContent='Clock out must be after clock in.';return}
   const e=_editEntry||timeLog[editingIdx];
   const oldJobsite=e.jobsite,oldIn=e.in,oldEmpId=e.empId; // v47.4: pre-edit values for orphan cleanup
@@ -4757,8 +4880,8 @@ async function updateExportPreview(){
   const tV=document.getElementById('s-log-to').value;
   const prev=document.getElementById('s-export-preview');
   if(!fV||!tV){prev.textContent='Select both dates to preview.';return}
-  const[fy,fm,fd]=fV.split('-').map(Number);const from=new Date(fy,fm-1,fd,0,0,0,0);
-  const[ty,tm,td]=tV.split('-').map(Number);const to=new Date(ty,tm-1,td,23,59,59,999);
+  const[fy,fm,fd]=fV.split('-').map(Number);const from=zMake(fy,fm,fd);
+  const[ty,tm,td]=tV.split('-').map(Number);const to=zMake(ty,tm,td,23,59,59,999);
   if(to<=from){prev.textContent='End date must be after start date.';return}
   prev.textContent='Loading…';
   const logs=await fetchExportLogs(from,to);
@@ -4771,8 +4894,8 @@ async function openExportConfirm(){
   const fV=document.getElementById('s-log-from').value;const tV=document.getElementById('s-log-to').value;
   const err=document.getElementById('s-export-err');
   if(!fV||!tV){err.textContent='Please select both dates.';return}
-  const[fy2,fm2,fd2]=fV.split('-').map(Number);const from=new Date(fy2,fm2-1,fd2,0,0,0,0);
-  const[ty2,tm2,td2]=tV.split('-').map(Number);const to=new Date(ty2,tm2-1,td2,23,59,59,999);
+  const[fy2,fm2,fd2]=fV.split('-').map(Number);const from=zMake(fy2,fm2,fd2);
+  const[ty2,tm2,td2]=tV.split('-').map(Number);const to=zMake(ty2,tm2,td2,23,59,59,999);
   if(to<=from){err.textContent='End date must be after start date.';return}
   err.textContent='';
   const logs=await fetchExportLogs(from,to);
@@ -4792,7 +4915,7 @@ async function openExportConfirm(){
   }
 
   // Determine if this is a preliminary (period not yet complete)
-  const isPrelim=to>new Date();
+  const isPrelim=to>nowDate();
   const periodStart=toDateStr(from);const periodEnd=toDateStr(to);
 
   // If preliminary — check for open punches and require estimated clock-out
@@ -4806,9 +4929,9 @@ async function openExportConfirm(){
         exportRange.logs.filter(l=>!l.out).forEach(l=>{
           const timeVal=estimates[l.dbId];if(!timeVal)return;
           const [h,m]=timeVal.split(':').map(Number);
-          const estOut=new Date(l.in);estOut.setHours(h,m,0,0);
+          let estOut=zSetTime(l.in,h,m);
           // If est time is before clock-in (overnight edge), add a day
-          if(estOut<=l.in)estOut.setDate(estOut.getDate()+1);
+          if(estOut<=l.in)estOut=zAddDays(estOut,1);
           l.estimatedOut=estOut; // mark as estimated — not written to DB
           l.out=estOut;          // used for PDF calculation
         });
@@ -4905,15 +5028,16 @@ function estNoteForce(empName){
 // v49.8: default per-row estimate — use the employee's own submitted estimate when they have
 // one (see v49.7), otherwise fall back to "now" rounded to the nearest 15 min like before.
 function estDefaultTimeStr(p){
-  let base=new Date();
+  let base=nowDate();
   if(p.employeeEstimatedOut)base=p.employeeEstimatedOut;
-  else{const m=Math.round(base.getMinutes()/15)*15;base=new Date(base);base.setMinutes(m,0,0);} // Date rolls minute overflow into the hour correctly
-  return `${String(base.getHours()).padStart(2,'0')}:${String(base.getMinutes()).padStart(2,'0')}`;
+  else base=roundTime(base,15); // v49.21: nearest 15 min in APP_TZ (rolls into the next hour)
+  const bz=zParts(base);
+  return `${String(bz.h).padStart(2,'0')}:${String(bz.mi).padStart(2,'0')}`;
 }
 function estRowHours(p,timeVal){
   const [h,m]=timeVal.split(':').map(Number);
-  const estOut=new Date(p.in);estOut.setHours(h,m,0,0);
-  if(estOut<=p.in)estOut.setDate(estOut.getDate()+1); // overnight edge
+  let estOut=zSetTime(p.in,h,m);
+  if(estOut<=p.in)estOut=zAddDays(estOut,1); // overnight edge
   return Math.max(0,(estOut-p.in)/3600000);
 }
 
@@ -4990,7 +5114,7 @@ async function checkDupsAndProceed(){
       const dt=new Date(d.submitted_at);
       return `<div style="padding:5px 0;border-bottom:0.5px solid var(--bdr);">
         <strong>${d.employee_name}</strong>
-        <span style="color:var(--txt2);font-size:11px;display:block;">Final submission by ${d.submitted_by} on ${dt.toLocaleDateString([],{month:'short',day:'numeric'})} at ${dt.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</span>
+        <span style="color:var(--txt2);font-size:11px;display:block;">Final submission by ${d.submitted_by} on ${dt.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} at ${dt.toLocaleTimeString([],{timeZone:APP_TZ,hour:'2-digit',minute:'2-digit'})}</span>
       </div>`;
     }).join('');
     exportRange.dups=dups;
@@ -5068,14 +5192,13 @@ async function doExport(){
     if(!isPrelim)dismissPrelimBanner();
     // If preliminary, store reminder info in sessionStorage
     if(isPrelim){
-      const reviewDate=new Date(exportRange.to);
-      // Next working day after period end
-      reviewDate.setDate(reviewDate.getDate()+1);
-      if(reviewDate.getDay()===6)reviewDate.setDate(reviewDate.getDate()+2);
-      if(reviewDate.getDay()===0)reviewDate.setDate(reviewDate.getDate()+1);
+      // Next working day after period end (APP_TZ calendar)
+      let reviewDate=zAddDays(exportRange.to,1);
+      if(zParts(reviewDate).dow===6)reviewDate=zAddDays(reviewDate,2);
+      if(zParts(reviewDate).dow===0)reviewDate=zAddDays(reviewDate,1);
       sessionStorage.setItem('prelim_reminder',JSON.stringify({
-        period:`${exportRange.from.toLocaleDateString([],{month:'short',day:'numeric'})} – ${exportRange.to.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`,
-        submittedAt:new Date().toISOString(),
+        period:`${exportRange.from.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${exportRange.to.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`,
+        submittedAt:nowDate().toISOString(),
         reviewDate:toDateStr(reviewDate),
         supId:activeSup.id
       }));
@@ -5090,9 +5213,9 @@ function generatePDF(){
   if(!logs.length){showCustomAlert('No data','No punch records to export.');return}
 
   // ── Helpers ──
-  const fmtTime=d=>d instanceof Date?d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'—';
-  const periodFrom=exportRange.from.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'});
-  const periodTo=exportRange.to.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'});
+  const fmtTime=d=>d instanceof Date?d.toLocaleTimeString([],{timeZone:APP_TZ,hour:'2-digit',minute:'2-digit'}):'—';
+  const periodFrom=exportRange.from.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'});
+  const periodTo=exportRange.to.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'});
   const isPrelim=exportRange.isPrelim||false;
   const estimatedOut=exportRange.estimatedOut||null;
 
@@ -5273,7 +5396,7 @@ function generatePDF(){
       COL_WIDTHS.forEach(w=>{rx+=w;if(rx<ML+CW)doc.line(rx,y,rx,y+rH);});
       doc.rect(ML,y,CW,rH);
 
-      const dateStr=r.date.toLocaleDateString([],{weekday:'short',month:'short',day:'numeric'});
+      const dateStr=r.date.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'});
       const inStr=fmtTime(r.clockIn);
       const outStr=r.clockOut?(fmtTime(r.clockOut)+(r.hasEstimated?' (est.)':'')):'—';
       const hrsStr=r.hrs>0?r.hrs.toFixed(2):'—';
@@ -5359,8 +5482,8 @@ function generatePDF(){
   });
 
   // ── Save ──
-  const f=exportRange.from.toLocaleDateString([],{month:'short',day:'numeric'}).replace(' ','-');
-  const t2=exportRange.to.toLocaleDateString([],{month:'short',day:'numeric'}).replace(' ','-');
+  const f=exportRange.from.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'}).replace(' ','-');
+  const t2=exportRange.to.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'}).replace(' ','-');
   const sites=activeSup?(activeSup.jobsites||[]):[];
   const siteName=sites.length===1?sites[0]:'MultiSite';
   const filePrefix=isPrelim?'PRELIMINARY_':'';
@@ -5431,7 +5554,7 @@ async function refreshAdminEmpCorrect(){
   if(!_adminCorrectEmpId)return;
   const period=subStatusPeriod(); // same Current/Last toggle as the panel underneath
   document.getElementById('admin-correct-period').textContent=
-    `${period.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+    `${period.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
   // v47.6: also fetch this employee's status rows so out-of-submission can be checked per punch
   // (needs each punch's own jobsite's row — same helper the My Timecard panel uses).
   const [punchRes,statusRows,empNote]=await Promise.all([
@@ -5502,7 +5625,7 @@ async function refreshSubmissionsPanel(){
   const container=document.getElementById('submissions-list');
   container.innerHTML='<p style="color:var(--txt2);font-size:13px;padding:12px 0;">Loading…</p>';
   const period=subStatusPeriod();
-  const periodLabel=`${period.start.toLocaleDateString([],{month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'})}`;
+  const periodLabel=`${period.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} – ${period.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
   const lbl=document.getElementById('sub-period-label');if(lbl)lbl.textContent=periodLabel;
 
   const [statusMap,punchRes,notesMap]=await Promise.all([
@@ -5538,7 +5661,7 @@ async function refreshSubmissionsPanel(){
   const sitesOrdered=[...new Set([...JOBSITES.filter(j=>siteEmpSet[j]),...Object.keys(siteEmpSet).filter(j=>!JOBSITES.includes(j))])];
 
   const empNameById={};(employees||[]).forEach(e=>{empNameById[e.id]=e.name;});
-  const now=new Date();
+  const now=nowDate();
   const periodEnded=_subPeriodMode==='last'||now>=period.end;
   let anyFullyReadyAnywhere=false;
 
@@ -6015,7 +6138,7 @@ function closeDbMaintModal(){
 const ARCHIVE_MIN_MONTHS_AGO=6; // safety floor — cutoff can't be more recent than this, so a
                                  // fat-fingered date can't sweep up punches still mid-workflow
 function archiveMinCutoff(){
-  const d=new Date();d.setMonth(d.getMonth()-ARCHIVE_MIN_MONTHS_AGO);return d;
+  const z=zParts(nowDate());return zMake(z.y,z.mo-ARCHIVE_MIN_MONTHS_AGO,z.d,z.h,z.mi);
 }
 async function archiveOldPunches(){
   const status=document.getElementById('archive-status');
@@ -6024,7 +6147,7 @@ async function archiveOldPunches(){
   const dateV=document.getElementById('archive-cutoff-date').value;
   if(!dateV){status.textContent='Pick a cutoff date first.';status.style.color='var(--red)';return;}
   const [y,m,d]=dateV.split('-').map(Number);
-  const cutoff=new Date(y,m-1,d,0,0,0,0);
+  const cutoff=zMake(y,m,d);
   if(cutoff>archiveMinCutoff()){
     status.textContent=`Cutoff must be at least ${ARCHIVE_MIN_MONTHS_AGO} months in the past — too recent risks archiving punches still mid-submission.`;
     status.style.color='var(--red)';
@@ -6042,7 +6165,7 @@ async function archiveOldPunches(){
     }
     showCustomConfirm(
       'Archive old punches',
-      `This will download ${rows.length} punch${rows.length!==1?'es':''} from before ${cutoff.toLocaleDateString()} as a JSON file, then permanently remove them from the live database.`,
+      `This will download ${rows.length} punch${rows.length!==1?'es':''} from before ${cutoff.toLocaleDateString([],{timeZone:APP_TZ})} as a JSON file, then permanently remove them from the live database.`,
       'Make sure the file finishes saving before continuing — the downloaded file is the only copy after this runs. This cannot be undone from within the app.',
       `Archive ${rows.length} punch${rows.length!==1?'es':''}`,
       'var(--amber)',
@@ -6061,11 +6184,11 @@ async function doArchivePunches(rows,cutoff){
   btn.disabled=true;
   status.textContent='Downloading…';status.style.color='var(--txt2)';
   try{
-    const payload={archived_at:new Date().toISOString(),cutoff:cutoff.toISOString(),app_version:'v49.20',tables:{punches:rows}};
+    const payload={archived_at:nowDate().toISOString(),cutoff:cutoff.toISOString(),app_version:'v49.21',tables:{punches:rows}};
     const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
     const url=URL.createObjectURL(blob);
     const a=document.createElement('a');
-    const stamp=new Date().toISOString().slice(0,10);
+    const stamp=nowDate().toISOString().slice(0,10);
     a.href=url;a.download=`PanoramaTrack_Archive_${stamp}.json`;
     document.body.appendChild(a);a.click();
     document.body.removeChild(a);URL.revokeObjectURL(url);
@@ -6079,7 +6202,7 @@ async function doArchivePunches(rows,cutoff){
       if(error)throw new Error(error.message);
       status.textContent=`Removing from live database… ${Math.min(i+CHUNK,ids.length)} of ${ids.length}`;
     }
-    status.textContent=`✓ Archived and removed ${rows.length} punch${rows.length!==1?'es':''} from before ${cutoff.toLocaleDateString()}.`;
+    status.textContent=`✓ Archived and removed ${rows.length} punch${rows.length!==1?'es':''} from before ${cutoff.toLocaleDateString([],{timeZone:APP_TZ})}.`;
     status.style.color='var(--green)';
     document.getElementById('archive-cutoff-date').value='';
   }catch(e){
@@ -6110,11 +6233,11 @@ async function runBackup(){
       if(error)throw new Error(`${step.key}: ${error.message}`);
       tables[step.key]=data||[];
     }
-    const payload={backed_up_at:new Date().toISOString(),app_version:'v49.20',tables};
+    const payload={backed_up_at:nowDate().toISOString(),app_version:'v49.21',tables};
     const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
     const url=URL.createObjectURL(blob);
     const a=document.createElement('a');
-    const stamp=new Date().toISOString().slice(0,10);
+    const stamp=nowDate().toISOString().slice(0,10);
     a.href=url;a.download=`PanoramaTrack_Backup_${stamp}.json`;
     document.body.appendChild(a);a.click();
     document.body.removeChild(a);URL.revokeObjectURL(url);
@@ -6139,7 +6262,7 @@ function checkPrelimReminder(){
     const banner=document.getElementById('prelim-banner');
     const text=document.getElementById('prelim-banner-text');
     if(banner&&text){
-      text.innerHTML=`<b>⚠ Preliminary report pending final review</b><br>You submitted a preliminary report for ${r.period} on ${new Date(r.submittedAt).toLocaleDateString([],{month:'short',day:'numeric'})}. Please review any post-holiday punches and submit the Final report.`;
+      text.innerHTML=`<b>⚠ Preliminary report pending final review</b><br>You submitted a preliminary report for ${r.period} on ${new Date(r.submittedAt).toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})}. Please review any post-holiday punches and submit the Final report.`;
       banner.style.display='block';
     }
   } catch(e){}
