@@ -354,7 +354,8 @@ function computeStartTimeOptions(punchIn){
 // punch in My Timecard (employee, soft flag) and the Submissions panel / admin correction modal
 // (supervisor/GM fallback, blocking — same tier as an unresolved auto-clock or pending waive).
 function needsStartTimeConfirm(entry){
-  if(!entry||!entry.in||entry.declaredStart)return false;
+  // v50.0: an estimated future day was never a real clock-in — no start time to confirm
+  if(!entry||!entry.in||entry.declaredStart||entry.isEstimate)return false;
   const opts=computeStartTimeOptions(entry.in);
   return !!(opts&&opts.length);
 }
@@ -414,6 +415,228 @@ function paidHours(entry){
 // Used by the needs-review filter, the Needs Review tile, and the export gate.
 function isPendingWaive(entry){
   return !!entry && entry.lunchWaiveRequested===true && entry.lunchWaived==null;
+}
+
+/* ─── v50.0: Estimated future days (holiday early payroll) ──────────────────────────────────
+   The office wants timecards before the holidays, so the rest of the CURRENT pay period can be
+   filled in with estimated shifts. Each estimated day is an ordinary punch row with
+   is_estimate=true and its planned in/out (migration_estimated_days.sql), so totals, PDFs, Excel
+   and the submit gates all count it with no special path, and the normal pay rules (rounding,
+   scheduled-end credit, lunch) apply — a 7:00–3:30 estimate pays 8.0h like a real day.
+   - Entered by the employee (My Timecard) or, in bulk, by a supervisor/admin (logs).
+   - Clock-in on a day with an estimate TAKES OVER that row (real time, is_estimate=false)
+     instead of adding a second punch. Updating (not delete+insert) stamps updated_at, so the
+     "Updated since sent/export" flag + "re-export changed only" show the office what moved.
+   - An estimate whose day has passed without a clock-in is flagged "Estimated — not worked"
+     for the supervisor/admin to delete or keep (e.g. a paid stat holiday). Never auto-deleted. */
+const EST_MIGRATION_MSG='Estimated days need a database update first (migration_estimated_days.sql). Ask the admin to run it.';
+// Estimate whose company-zone day has ended without the employee clocking in.
+function isEstimateNotWorked(p,now){
+  return !!(p&&p.isEstimate&&p.in instanceof Date&&zDayNum(p.in)<zDayNum(now||nowDate()));
+}
+// Days that can still get an estimate: today through the period's last day (start-of-day
+// instants in APP_TZ). Never a past day, never past the period.
+function estDayOptions(period,now){
+  const out=[];
+  if(!period)return out;
+  let d=zStartOfDay(now>period.start?now:period.start);
+  for(let i=0;i<20&&d<=period.end;i++){out.push(d);d=zAddDays(d,1);}
+  return out;
+}
+// Planned in/out for one day from 'HH:MM' strings; an end at/before the start rolls to the next
+// day (overnight shift), same rule as the estimated-clock-out modal.
+function estShiftTimes(day,startHHMM,endHHMM){
+  const [sh,sm]=String(startHHMM).split(':').map(Number);
+  const [eh,em]=String(endHHMM).split(':').map(Number);
+  const inT=zSetTime(day,sh,sm);
+  let outT=zSetTime(day,eh,em);
+  if(outT<=inT)outT=zAddDays(outT,1);
+  return {in:inT,out:outT};
+}
+// Insert rows for emps × days. existing: [{empId,in}] — any punch (real or estimate) already on
+// that employee's day skips it, so an estimate never doubles a real shift or another estimate.
+function buildEstimateRows(emps,days,startHHMM,endHHMM,jobsite,acts,existing){
+  const taken=new Set((existing||[]).map(p=>String(p.empId)+'|'+zDayNum(p.in)));
+  const rows=[],skipped=[];
+  (emps||[]).forEach(emp=>{
+    (days||[]).forEach(day=>{
+      const key=String(emp.id)+'|'+zDayNum(day);
+      if(taken.has(key)){skipped.push({emp,day});return;}
+      taken.add(key);
+      const t=estShiftTimes(day,startHHMM,endHHMM);
+      rows.push({employee_id:emp.id,employee_name:emp.name,department:emp.dept,jobsite,
+        clock_in:t.in.toISOString(),clock_out:t.out.toISOString(),activities:[...(acts||[])],
+        auto_clocked:false,manual_entry:false,is_estimate:true});
+    });
+  });
+  return {rows,skipped};
+}
+// The estimate a real punch on `when`'s company-zone day should take over (earliest that day).
+function pickEstimateForDay(entries,when){
+  const dn=zDayNum(when);
+  return (entries||[]).filter(p=>p.isEstimate&&p.in instanceof Date&&zDayNum(p.in)===dn)
+    .sort((a,b)=>a.in-b.in)[0]||null;
+}
+// DB lookup of the above. Any error (offline, column not migrated yet) → null, and the caller
+// simply inserts a new punch exactly as before v50.0.
+async function fetchEstimateForDay(empId,when){
+  try{
+    const {data,error}=await sb.from('punches').select('*')
+      .eq('employee_id',empId).eq('is_estimate',true)
+      .gte('clock_in',zStartOfDay(when).toISOString()).lte('clock_in',zEndOfDay(when).toISOString())
+      .order('clock_in',{ascending:true});
+    if(error||!data)return null;
+    return pickEstimateForDay(data.map(dbRowToEntry),when);
+  }catch(e){return null;}
+}
+// Turn an estimate row into a real punch. Guarded on is_estimate=true so two devices can't both
+// take over the same row. Returns the updated DB row, or null (caller falls back to insert).
+async function convertEstimateRow(est,fields){
+  if(!est||!est.dbId)return null;
+  const upd=Object.assign({auto_clocked:false,edited_after_auto:false,estimated_clock_out:null,
+    declared_start_time:null,lunch_waive_requested:false,lunch_waived:null},fields,{is_estimate:false});
+  const {data,error}=await sb.from('punches').update(upd).eq('id',est.dbId).eq('is_estimate',true).select();
+  if(error||!data||!data.length)return null;
+  return data[0];
+}
+// Editing an estimate: moved onto a past day → it's a record of a real shift now (manual punch);
+// today or later → still an estimate (today's must stay one so the clock-in can take it over).
+// undefined for a non-estimate, so edit payloads only touch the column when it matters.
+function estimateFlagAfterEdit(wasEstimate,newIn,now){
+  if(!wasEstimate)return undefined;
+  return zDayNum(newIn)>=zDayNum(now||nowDate());
+}
+// Badges shared by every log view.
+function estimateBadgeHtml(p,now){
+  if(!p||!p.isEstimate)return '';
+  return isEstimateNotWorked(p,now)
+    ?'<span class="badge b-estx" style="margin-right:2px;">⚠️ Estimated — not worked</span>'
+    :'<span class="badge b-est" style="margin-right:2px;">📅 Estimate</span>';
+}
+
+/* Estimated-days modal — ctx 'mytc' (employee, self only), 'sup' (crew first) or 'master'. */
+let _estCtx=null,_estActs=new Set(),_estEmpSel=new Set(),_estCrewIds=null,_estBusy=false;
+async function openEstDaysModal(ctx){
+  _estCtx=ctx;_estActs=new Set();_estEmpSel=new Set();_estCrewIds=null;
+  const period=getPeriodByOffset(0);
+  const days=estDayOptions(period,nowDate());
+  const fmtD=d=>d.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'});
+  document.getElementById('est-period-note').textContent=
+    `Current pay period: ${period.start.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric'})} \u2013 ${period.end.toLocaleDateString([],{timeZone:APP_TZ,month:'short',day:'numeric',year:'numeric'})}`;
+  document.getElementById('est-day-list').innerHTML=days.map(d=>
+    `<label class="est-chk"><input type="checkbox" class="est-day-chk" value="${toDateStr(d)}" data-dow="${zParts(d).dow}"/>${fmtD(d)}</label>`).join('');
+  document.getElementById('est-start').value=APP_SETTINGS.schedStartTime||'07:00';
+  document.getElementById('est-end').value=APP_SETTINGS.schedEndTime||'15:30';
+  let sites;
+  if(ctx==='mytc')sites=JOBSITES.filter(j=>(myTcSiteStageMap[j]||TC_STAGE.OPEN)===TC_STAGE.OPEN);
+  else if(ctx==='sup'){const mine=(activeSup&&activeSup.jobsites)||[];sites=[...mine,...JOBSITES.filter(j=>!mine.includes(j))];}
+  else sites=[...JOBSITES];
+  document.getElementById('est-jobsite').innerHTML=sites.map(j=>`<option>${escHtml(j)}</option>`).join('');
+  document.getElementById('est-act-grid').innerHTML=[...ACTIVITIES].sort((a,b)=>a.name.localeCompare(b.name)).map((a,i)=>
+    `<button type="button" class="act-btn" data-act-i="${i}" onclick="toggleEstAct(this)">${escHtml(a.name)}</button>`).join('');
+  document.getElementById('est-act-grid').dataset.names=JSON.stringify([...ACTIVITIES].sort((a,b)=>a.name.localeCompare(b.name)).map(a=>a.name));
+  const empWrap=document.getElementById('est-emp-wrap');
+  empWrap.style.display=ctx==='mytc'?'none':'';
+  document.getElementById('est-emp-search').value='';
+  document.getElementById('est-emp-all-wrap').style.display=ctx==='sup'?'':'none';
+  document.getElementById('est-emp-all').checked=false;
+  document.getElementById('est-for').textContent=ctx==='mytc'&&myTcEmp?`For ${myTcEmp.name}`:'';
+  document.getElementById('est-err').textContent='';
+  document.getElementById('est-save-btn').disabled=false;
+  document.getElementById('est-modal-bg').style.display='flex';
+  if(ctx==='sup'){
+    // Crew = anyone with a punch at this supervisor's sites last or this period.
+    document.getElementById('est-emp-list').innerHTML='<p style="font-size:12px;color:var(--txt3);margin:4px 0;">Loading crew…</p>';
+    const {data}=await sb.from('punches').select('employee_id')
+      .in('jobsite',(activeSup&&activeSup.jobsites)||[]).gte('clock_in',getPeriodByOffset(1).start.toISOString());
+    if(_estCtx!=='sup')return;
+    _estCrewIds=new Set((data||[]).map(r=>String(r.employee_id)));
+  }
+  renderEstEmpList();
+}
+function closeEstDaysModal(){document.getElementById('est-modal-bg').style.display='none';_estCtx=null;}
+function toggleEstAct(btn){
+  const names=JSON.parse(document.getElementById('est-act-grid').dataset.names||'[]');
+  const n=names[+btn.dataset.actI];if(n==null)return;
+  if(_estActs.has(n))_estActs.delete(n);else _estActs.add(n);
+  btn.classList.toggle('sel',_estActs.has(n));
+}
+function estPickDays(which){
+  document.querySelectorAll('.est-day-chk').forEach(c=>{
+    const dow=+c.dataset.dow;
+    c.checked=which==='weekdays'?(dow>=1&&dow<=5):which==='all';
+  });
+}
+function estShownEmployees(){
+  if(_estCtx==='mytc')return [];
+  const q=(document.getElementById('est-emp-search').value||'').trim().toLowerCase();
+  const showAll=_estCtx!=='sup'||document.getElementById('est-emp-all').checked||!_estCrewIds;
+  let roster=employees.filter(e=>e.active).slice().sort((a,b)=>a.name.localeCompare(b.name));
+  if(!showAll)roster=roster.filter(e=>_estCrewIds.has(String(e.id)));
+  if(q)roster=roster.filter(e=>e.name.toLowerCase().includes(q));
+  return roster;
+}
+function renderEstEmpList(){
+  const list=document.getElementById('est-emp-list');
+  if(_estCtx==='mytc'){list.innerHTML='';return;}
+  const roster=estShownEmployees();
+  list.innerHTML=roster.length?roster.map(e=>
+    `<label class="est-chk"><input type="checkbox" ${_estEmpSel.has(String(e.id))?'checked':''} onchange="toggleEstEmp('${String(e.id).replace(/'/g,"\\'")}',this.checked)"/>${escHtml(e.name)}</label>`).join('')
+    :`<p style="font-size:12px;color:var(--txt3);margin:4px 0;">${_estCtx==='sup'&&!document.getElementById('est-emp-all').checked?'No crew found for your sites — tick "Show all employees".':'No employees match.'}</p>`;
+  document.getElementById('est-emp-count').textContent=_estEmpSel.size?`${_estEmpSel.size} selected`:'';
+}
+function toggleEstEmp(id,on){
+  if(on)_estEmpSel.add(String(id));else _estEmpSel.delete(String(id));
+  document.getElementById('est-emp-count').textContent=_estEmpSel.size?`${_estEmpSel.size} selected`:'';
+}
+function estSelectShown(on){
+  estShownEmployees().forEach(e=>{if(on)_estEmpSel.add(String(e.id));else _estEmpSel.delete(String(e.id));});
+  renderEstEmpList();
+}
+async function saveEstDays(){
+  if(_estBusy)return;
+  const err=document.getElementById('est-err');err.textContent='';
+  const dayVals=[...document.querySelectorAll('.est-day-chk:checked')].map(c=>c.value);
+  if(!dayVals.length){err.textContent='Tick at least one day.';return;}
+  const st=document.getElementById('est-start').value,en=document.getElementById('est-end').value;
+  if(!st||!en){err.textContent='Set a start and an end time.';return;}
+  if(st===en){err.textContent='Start and end can\u2019t be the same time.';return;}
+  const jobsite=document.getElementById('est-jobsite').value;
+  if(!jobsite){err.textContent='Pick a jobsite.';return;}
+  const ctx=_estCtx;
+  const emps=ctx==='mytc'?(myTcEmp?[myTcEmp]:[]):employees.filter(e=>_estEmpSel.has(String(e.id)));
+  if(!emps.length){err.textContent='Tick at least one employee.';return;}
+  // Re-check against the period as of now (the modal can sit open across midnight).
+  const valid=new Set(estDayOptions(getPeriodByOffset(0),nowDate()).map(toDateStr));
+  if(dayVals.some(v=>!valid.has(v))){err.textContent='The days available have changed (a day passed). Close this and open it again.';return;}
+  const days=dayVals.map(v=>zFromDateStr(v)).sort((a,b)=>a-b);
+  _estBusy=true;document.getElementById('est-save-btn').disabled=true;
+  try{
+    const {data:ex,error:exErr}=await sb.from('punches').select('employee_id,clock_in')
+      .in('employee_id',emps.map(e=>e.id))
+      .gte('clock_in',zStartOfDay(days[0]).toISOString())
+      .lte('clock_in',zEndOfDay(days[days.length-1]).toISOString());
+    if(exErr){err.textContent='Could not check existing punches: '+exErr.message;return;}
+    const existing=(ex||[]).map(r=>({empId:r.employee_id,in:new Date(r.clock_in)}));
+    const {rows,skipped}=buildEstimateRows(emps,days,st,en,jobsite,[..._estActs],existing);
+    if(!rows.length){err.textContent='Nothing to add \u2014 every ticked day already has a punch.';return;}
+    const {error}=await sb.from('punches').insert(rows);
+    if(error){err.textContent=/is_estimate/.test(error.message||'')?EST_MIGRATION_MSG:'DB error: '+error.message;return;}
+    closeEstDaysModal();
+    showNotif('\ud83d\udcc5','Estimated days added',`${rows.length} day${rows.length!==1?'s':''} \u2014 they update when the real punch happens`,'#c47f17',3200);
+    if(skipped.length){
+      const fmtD=d=>d.toLocaleDateString([],{timeZone:APP_TZ,weekday:'short',month:'short',day:'numeric'});
+      const lines=skipped.slice(0,12).map(s=>ctx==='mytc'?fmtD(s.day):`${s.emp.name} \u2014 ${fmtD(s.day)}`);
+      showCustomAlert('Some days were skipped',
+        `These already had a punch, so no estimate was added: ${lines.join('; ')}${skipped.length>12?` and ${skipped.length-12} more`:''}.`);
+    }
+    if(ctx==='mytc')await openMyTimecard(myTcEmp);
+    else if(ctx==='sup')refreshSupLog();
+    else refreshMasterLog();
+  } finally {
+    _estBusy=false;
+    const b=document.getElementById('est-save-btn');if(b)b.disabled=false;
+  }
 }
 
 /* ─── Timecard submission stage — data layer (v44.0) ───
@@ -863,7 +1086,10 @@ function dbRowToEntry(r){
     // v49.12: last insert/update timestamp, auto-maintained by a DB trigger (see
     // migration_punch_updated_at.sql) — never set from app.js. Powers the "updated since
     // submit/export" flags; null on a pre-migration row that's somehow still missing it.
-    updatedAt:r.updated_at?new Date(r.updated_at):null
+    updatedAt:r.updated_at?new Date(r.updated_at):null,
+    // v50.0: an estimated future day (holiday early payroll) — planned in/out, not a real punch.
+    // Turned into the real punch when the employee clocks in that day (see clock-in).
+    isEstimate:r.is_estimate===true
   };
 }
 
@@ -1289,12 +1515,24 @@ async function submitPin(){
     }
     const now=nowDate();
     const entry={empId:emp.id,name:emp.name,dept:emp.dept,jobsite:site,in:now,out:null,activity:[],autoClocked:false};
+    // v50.0: an estimated day for today (holiday early payroll) becomes THIS punch — same row,
+    // real clock-in, is_estimate=false — instead of a second punch beside it. Any lookup/update
+    // failure falls through to the normal insert below.
+    let data=null,error=null;
+    const est=await fetchEstimateForDay(emp.id,now);
+    if(est){
+      data=await convertEstimateRow(est,{employee_name:emp.name,department:emp.dept,jobsite:site,
+        clock_in:now.toISOString(),clock_out:null,activities:[],manual_entry:false});
+      // Worked a different site than estimated → the estimate's site may now have no punches
+      // this period; drop its stale status row (same hygiene as an edit that moves a punch).
+      if(data&&est.jobsite!==site)cleanupOrphanStatusRow(emp.id,est.jobsite,periodContaining(now)).catch(()=>{});
+    }
     // Write to DB
-    const {data,error}=await sb.from('punches').insert({
+    if(!data)({data,error}=await sb.from('punches').insert({
       employee_id:emp.id,employee_name:emp.name,department:emp.dept,
       jobsite:site,clock_in:now.toISOString(),activities:[],auto_clocked:false
-    }).select().single();
-    if(error){showNotif('✗','Error','Could not save punch — check connection','#E24B4A');return}
+    }).select().single());
+    if(error||!data){showNotif('✗','Error','Could not save punch — check connection','#E24B4A');return}
     entry.dbId=data.id;
     timeLog.push(entry);
     document.getElementById('kiosk-jobsite').value='';
@@ -1384,6 +1622,8 @@ async function openMyTimecard(emp,offset){
     : 'This pay period has already been submitted. Contact your supervisor for corrections.';
   document.getElementById('mytc-locked-note').style.display=myTcLocked?'block':'none';
   document.getElementById('mytc-add-btn').style.display=anyOpen?'block':'none';
+  // v50.0: estimated days — current period only (never on the last-period catch-up view)
+  document.getElementById('mytc-est-btn').style.display=(anyOpen&&!isCatchup)?'block':'none';
 
   // Load this employee's punches for the period in view straight from the DB
   // (timeLog only caches open punches, not the full period history)
@@ -1503,7 +1743,8 @@ function renderEmployeeTimecardPdf(doc,o){
   const addFn=(text,color)=>footnotes.push({lines:doc.splitTextToSize(S(text),CW),color});
   if(rows.some(r=>r.hasAuto))addFn('! Records marked ! were auto-clocked out at 12 hours and may require review.',RED_TEXT);
   if(rows.some(r=>r.hasOverlap))addFn('!! Rows marked !! have overlapping punches for the same day/jobsite (e.g. a duplicate clock-in) — your supervisor will verify these before pay is finalized.',RED_TEXT);
-  if(rows.some(r=>r.hasEstimated))addFn('Hours marked (est.) use your own estimated end time because the punch was still open when you submitted. They are PRELIMINARY until the punch is closed.',[214,123,17]);
+  if(rows.some(r=>r.hasEstOut))addFn('Hours marked (est.) use your own estimated end time because the punch was still open when you submitted. They are PRELIMINARY until the punch is closed.',[214,123,17]);
+  if(rows.some(r=>r.hasEstDay))addFn('Days marked (est.) are ESTIMATED shifts entered before they were worked (timecard handed in early). They are PRELIMINARY and update to your real times when you clock in that day.',[214,123,17]);
   if(o.pendingCount>0)addFn(`* Lunch-waive request pending supervisor decision — lunch is deducted until it is approved, so the hours on these days may increase.`,[214,123,17]);
   const fnReserve=footnotes.reduce((n,f)=>n+f.lines.length*FN_LINE_H+1,0);
   const noteReserve=pdfNoteReserve(o.noteLines);
@@ -1952,10 +2193,14 @@ async function submitMyTimecard(){
       await openMyTimecard(myTcEmp); // reload → shows updated per-site states
     }
   };
+  // v50.0: estimated days already cover what's left of the period \u2192 handing in early is the point
+  const hasUpcomingEst=myTcPunches.some(p=>p.isEstimate&&zDayNum(p.in)>=zDayNum(nowDate()));
   if(beforeEnd){
     showCustomConfirm(
       'Submit before the period ends?',
-      'The current pay period hasn\u2019t ended yet. If you have more shifts coming up this period, wait until after your last punch. Submit anyway?',
+      hasUpcomingEst
+        ?'The pay period hasn\u2019t ended yet. Your estimated days (\ud83d\udcc5) are included, and they update automatically to your real times when you clock in on those days. Make sure every day you expect to work is on your card. Submit now?'
+        :'The current pay period hasn\u2019t ended yet. If you have more shifts coming up this period, wait until after your last punch, or add estimated days (\ud83d\udcc5) for them. Submit anyway?',
       isSupEmp?'You can still pull your timecard back until it\u2019s exported.':'You can still pull your timecard back until your supervisor submits.',
       'Submit anyway','var(--amber)',doSubmit);
   } else {
@@ -2073,6 +2318,7 @@ function renderMyTcList(){
       const needsStart=!punchLocked&&needsStartTimeConfirm(e);
       const badges=[
         stillIn?'<span class="badge b-in">In</span>':'',
+        estimateBadgeHtml(e), // v50.0
         e.manualEntry?'<span class="badge b-amber">✎ Manual</span>':'',
         e.autoClocked?'<span class="badge" style="background:#3a1f1f;color:#e08585;">Auto-clocked</span>':'',
         punchLocked?'<span class="badge" style="background:var(--bg3);color:var(--txt3);font-size:9px;">🔒</span>':'',
@@ -2085,9 +2331,13 @@ function renderMyTcList(){
             <div style="font-size:13px;font-weight:700;color:var(--txt);margin-top:3px;">
               Paid: ${fmt(a.in)} &nbsp;→&nbsp; ${a.out?fmt(a.out):'—'}${paidHrs!=null?` · ${paidHrs.toFixed(2)}h`:''}
             </div>
-            <div style="font-size:11px;color:var(--txt3);margin-top:2px;">
+            ${e.isEstimate
+              ?`<div style="font-size:11px;color:${isEstimateNotWorked(e)?'var(--red)':'var(--amber)'};margin-top:2px;">${isEstimateNotWorked(e)
+                  ?'Estimated — no clock-in that day. Edit it with your real times, or tell your supervisor.'
+                  :`Estimated ${fmt(e.in)} → ${fmt(e.out)} — replaced by your real times when you clock in that day`}</div>`
+              :`<div style="font-size:11px;color:var(--txt3);margin-top:2px;">
               Actual: ${fmt(e.in)} &nbsp;→&nbsp; ${e.out?fmt(e.out):'—'}
-            </div>
+            </div>`}
             ${(!e.out&&e.employeeEstimatedOut)?`<div style="font-size:11px;color:var(--txt3);margin-top:2px;">You estimated out ~${fmt(e.employeeEstimatedOut)}</div>`:''}
             ${(e.activity&&e.activity.length)?`<div style="font-size:11px;color:var(--txt3);margin-top:4px;">${e.activity.join(', ')}</div>`:''}
           </div>
@@ -2137,7 +2387,7 @@ function openMyTcEdit(dbId){
   const punchStage=myTcSiteStageMap[e.jobsite]||TC_STAGE.OPEN;
   if(punchStage!==TC_STAGE.OPEN)return; // locked at this site
   myTcAdding=false;myTcEditingDbId=dbId;myTcEditActs=new Set(e.activity||[]);
-  document.getElementById('mytc-edit-title').textContent='Edit my punch';
+  document.getElementById('mytc-edit-title').textContent=e.isEstimate?'Edit estimated day 📅':'Edit my punch';
   setDtValue('mytc-edit-in',toLocal(e.in));
   setDtValue('mytc-edit-out',e.out?toLocal(e.out):'');
   document.getElementById('mytc-edit-jobsite').innerHTML=JOBSITES.map(j=>`<option${e.jobsite===j?' selected':''}>${j}</option>`).join('');
@@ -2188,13 +2438,26 @@ async function saveMyTcEdit(){
       clock_out:newOut?newOut.toISOString():null,
       activities:acts,auto_clocked:false,manual_entry:true
     };
-    const {error}=await sb.from('punches').insert(payload);
-    if(error){err.textContent='DB error: '+error.message;return}
+    // v50.0: a missed punch on a day that has an estimate replaces that estimate (same row)
+    // instead of sitting beside it as a duplicate shift.
+    const est=pickEstimateForDay(myTcPunches,newIn);
+    const converted=est?await convertEstimateRow(est,{jobsite,clock_in:payload.clock_in,
+      clock_out:payload.clock_out,activities:acts,manual_entry:true}):null;
+    if(!converted){
+      const {error}=await sb.from('punches').insert(payload);
+      if(error){err.textContent='DB error: '+error.message;return}
+    } else if(est.jobsite!==jobsite){
+      await cleanupOrphanStatusRow(emp.id,est.jobsite,periodContaining(est.in));
+    }
     closeMyTcEditModal();
-    showNotif('✓','Punch added','Saved to your timecard','#2f7d31',2600);
+    showNotif('✓',converted?'Estimate replaced':'Punch added',converted?'Your real times replaced the estimate for that day':'Saved to your timecard','#2f7d31',2600);
   } else {
     const e=myTcPunches.find(p=>String(p.dbId)===String(myTcEditingDbId));
     if(!e){err.textContent='Punch not found — reopen and try again.';return}
+    // v50.0: editing an estimate — stays one for today/later (needs an end time, or the kiosk
+    // would read it as "still clocked in"); moved to a past day it becomes a real manual punch.
+    const estFlag=estimateFlagAfterEdit(e.isEstimate,newIn,nowDate());
+    if(estFlag===true&&!newOut){err.textContent='An estimated day needs an end time.';return}
     const oldJobsite=e.jobsite,oldIn=e.in; // v47.4: capture pre-edit site/date for orphan cleanup
     const wasAuto=e.autoClocked;
     const editedAfterAuto=wasAuto&&!!newOut;
@@ -2210,6 +2473,7 @@ async function saveMyTcEdit(){
     upd.clock_out=newOut?newOut.toISOString():null;
     if(newOut)upd.estimated_clock_out=null; // v49.7: a real clock-out supersedes the employee's own guess
     if(editedAfterAuto){upd.auto_clocked=false;upd.edited_after_auto=true;}
+    if(estFlag!==undefined){upd.is_estimate=estFlag;if(estFlag)upd.manual_entry=false;}
     const {error}=await sb.from('punches').update(upd).eq('id',e.dbId);
     if(error){err.textContent='DB error: '+error.message;return}
     // Keep the in-memory open-punch cache consistent for this device too
@@ -2823,6 +3087,8 @@ async function refreshSupLog(){
     const waivePend=records.filter(l=>isPendingWaive(l)).length;
     const startPend=records.filter(l=>needsStartTimeConfirm(l)).length; // v49.17
     const still=records.filter(l=>!l.out).length;
+    const estDays=records.filter(l=>l.isEstimate&&!isEstimateNotWorked(l)).length; // v50.0
+    const estMissed=records.filter(l=>isEstimateNotWorked(l)).length;
     // Force Submit (v44.0 Build 3, widened v44.2): sites among this supervisor's own jobsites
     // where this employee has punches this period but no valid submission — either no status
     // row yet (never submitted) OR a row that exists but is back at 'open' (pulled back).
@@ -2853,7 +3119,7 @@ async function refreshSupLog(){
     const sendBtn=sendableSites.length
       ? `<button class="btn-sm" onclick="event.stopPropagation();supSendEmployeeToOffice('${empId}','${data.name.replace(/'/g,"\\'")}')" style="background:var(--green-l,#d8f0d8);color:var(--green,#2f7d31);border:0.5px solid var(--green,#2f7d31);margin-left:6px;">Send to office</button>`
       : '';
-    const summary=`${records.length} punch${records.length!==1?'es':''} · ${totalHrs.toFixed(1)}h${flags?` · <span style="color:#e07070;font-weight:600;">${flags} ⚠️ needs review</span>`:''}${waivePend?` · <span style="color:#c47f17;font-weight:600;">${waivePend} 🍴 lunch waive</span>`:''}${startPend?` · <span style="color:#c47f17;font-weight:600;">${startPend} ⚠️ start time</span>`:''}${still?` · <span style="color:var(--green);">${still} still in</span>`:''}`;
+    const summary=`${records.length} punch${records.length!==1?'es':''} · ${totalHrs.toFixed(1)}h${flags?` · <span style="color:#e07070;font-weight:600;">${flags} ⚠️ needs review</span>`:''}${waivePend?` · <span style="color:#c47f17;font-weight:600;">${waivePend} 🍴 lunch waive</span>`:''}${startPend?` · <span style="color:#c47f17;font-weight:600;">${startPend} ⚠️ start time</span>`:''}${estDays?` · <span style="color:var(--amber);font-weight:600;">${estDays} 📅 estimated</span>`:''}${estMissed?` · <span style="color:var(--red);font-weight:600;">${estMissed} ⚠️ estimated, not worked</span>`:''}${still?` · <span style="color:var(--green);">${still} still in</span>`:''}`;
     const rows=records.map(l=>{
       const idx=timeLog.indexOf(l);
       const ph=paidHours(l);const hrs=ph!=null?ph.toFixed(2):'—';
@@ -2862,6 +3128,7 @@ async function refreshSupLog(){
       if(!l.out&&l.employeeEstimatedOut)outTxt+=`<div style="font-size:10px;color:var(--txt3);">est. out ${fmt(l.employeeEstimatedOut)}</div>`;
       let actBadges=l.autoClocked?`<span class="badge b-auto">Auto-out ⚠️</span>`:(l.activity&&l.activity.length?l.activity.map(a=>`<span class="badge b-blue" style="margin-right:2px;">${a}</span>`).join(''):'—');
       if(l.manualEntry)actBadges=`<span class="badge" style="background:#f0a830;color:#3a2600;margin-right:2px;">✎ Manual</span>`+actBadges;
+      actBadges=estimateBadgeHtml(l)+actBadges; // v50.0
       // v42.0 lunch-waive status badge
       if(isPendingWaive(l))actBadges+=`<span class="badge" style="background:#fff2d6;color:#7a5200;margin-left:2px;">🍴 Waive pending</span>`;
       else if(l.lunchWaived===true)actBadges+=`<span class="badge" style="background:#d8f0d8;color:#1f5e1f;margin-left:2px;">🍴 Waived</span>`;
@@ -2881,7 +3148,7 @@ async function refreshSupLog(){
       }
       const isAssignedSite=(activeSup.jobsites||[]).includes(l.jobsite);
       const siteColor=isAssignedSite?'b-blue':'b-amber'; // amber = unassigned/temp site
-      return `<tr class="${l.autoClocked?'row-auto':''}">
+      return `<tr class="${l.autoClocked?'row-auto':(l.isEstimate?'row-est':'')}">
         <td style="font-size:12px;color:var(--txt2);">${fmtDt(l.in)}</td>
         <td style="font-size:11px;"><span class="badge ${siteColor}" title="${isAssignedSite?'':'Temporary or unassigned site'}">${l.jobsite}</span></td>
         <td style="font-size:12px;">${outTxt}</td>
@@ -3912,7 +4179,8 @@ async function refreshMasterLog(){
     const totalHrs=logs.reduce((s,l)=>s+(paidHours(l)||0),0);
     const empCount=new Set(logs.map(l=>l.empId)).size;
     const flags=logs.filter(l=>l.autoClocked).length;
-    prev.innerHTML=`<strong>${logs.length}</strong> records &nbsp;·&nbsp; <strong>${empCount}</strong> employee${empCount!==1?'s':''} &nbsp;·&nbsp; <strong>${totalHrs.toFixed(1)}h</strong> total${flags?` &nbsp;·&nbsp; <strong style="color:#e07070;">${flags} ⚠️ need review</strong>`:''}`;
+    const estN=logs.filter(l=>l.isEstimate).length,estMissN=logs.filter(l=>isEstimateNotWorked(l)).length; // v50.0
+    prev.innerHTML=`<strong>${logs.length}</strong> records &nbsp;·&nbsp; <strong>${empCount}</strong> employee${empCount!==1?'s':''} &nbsp;·&nbsp; <strong>${totalHrs.toFixed(1)}h</strong> total${flags?` &nbsp;·&nbsp; <strong style="color:#e07070;">${flags} ⚠️ need review</strong>`:''}${estN?` &nbsp;·&nbsp; <strong style="color:#f0a830;">${estN} 📅 estimated${estMissN?` (${estMissN} not worked)`:''}</strong>`:''}`;
   } else {
     prev.textContent='No records match the selected filters.';
   }
@@ -3926,11 +4194,12 @@ async function refreshMasterLog(){
     if(!l.out&&l.employeeEstimatedOut)outTxt+=`<div style="font-size:10px;color:var(--txt3);">est. out ${fmt(l.employeeEstimatedOut)}</div>`;
     let actBadges=l.autoClocked?`<span class="badge b-auto">Auto-out ⚠️</span>`:(l.activity&&l.activity.length?l.activity.map(a=>`<span class="badge b-blue" style="margin-right:2px;">${a}</span>`).join(''):'—');
     if(l.manualEntry)actBadges=`<span class="badge" style="background:#f0a830;color:#3a2600;margin-right:2px;">✎ Manual</span>`+actBadges;
+    actBadges=estimateBadgeHtml(l)+actBadges; // v50.0
     if(isPendingWaive(l))actBadges+=`<span class="badge" style="background:#fff2d6;color:#7a5200;margin-left:2px;">🍴 Waive pending</span>`;
     else if(l.lunchWaived===true)actBadges+=`<span class="badge" style="background:#d8f0d8;color:#1f5e1f;margin-left:2px;">🍴 Waived</span>`;
     else if(l.lunchWaiveRequested&&l.lunchWaived===false)actBadges+=`<span class="badge" style="background:#f0d8d8;color:#7a2020;margin-left:2px;">🍴 Waive denied</span>`;
     const si=JOBSITES.indexOf(l.jobsite);const color=si>=0?getSiteColor(si):'#555';
-    return `<tr class="${l.autoClocked?'row-auto':''}">
+    return `<tr class="${l.autoClocked?'row-auto':(l.isEstimate?'row-est':'')}">
       <td>${l.name}${l.autoClocked?' ⚠️':''}</td>
       <td><span style="display:inline-flex;align-items:center;gap:4px;"><span class="site-stripe" style="background:${color}"></span>${l.jobsite||'—'}</span></td>
       <td style="font-size:12px;">${fmtDt(l.in)}</td>
@@ -4080,12 +4349,13 @@ async function doMasterExcelZip(){
 
   // ── Group by employee → week → jobsite → date ──
   const sorted=[...logs].sort((a,b)=>a.in-b.in);
-  const emps={};const overflowWarn=[];const multiCodeWarn=[];const outsideWarn=[];const overlapWarn=[];
+  const emps={};const overflowWarn=[];const multiCodeWarn=[];const outsideWarn=[];const overlapWarn=[];const estWarn=[];
   sorted.forEach(l=>{
     const dayDiff=zDayNum(l.in)-startDayNum;
     const week=dayDiff<7?0:1;
     if(dayDiff<0||dayDiff>13){outsideWarn.push(l.name);return;} // outside the 14-day grid
     const ph=paidHours(l);if(!ph||ph<=0)return;
+    if(l.isEstimate)estWarn.push(l.name); // v50.0: the template has no marker — say so in the summary
     const site=l.jobsite||'(No site)';
     const e=emps[l.empId]||(emps[l.empId]={name:l.name,weeks:[{order:[],sites:{}},{order:[],sites:{}}]});
     const W=e.weeks[week];
@@ -4183,6 +4453,7 @@ async function doMasterExcelZip(){
   let msg=`${fileCount} timesheet${fileCount!==1?'s':''} exported for ${empList.length} employee${empList.length!==1?'s':''}`;
   if(overflowWarn.length)msg+=` · ${[...new Set(overflowWarn)].length} had 4+ sites (extra sheet added)`;
   if(overlapWarn.length)msg+=` · ⚠ ${[...new Set(overlapWarn)].length} had overlapping punches (hours summed — verify)`;
+  if(estWarn.length)msg+=` · 📅 ${estWarn.length} estimated day${estWarn.length!==1?'s':''} for ${[...new Set(estWarn)].length} employee${[...new Set(estWarn)].length!==1?'s':''} included (PRELIMINARY)`;
   showNotif('✓','Excel pack exported',msg,'#1D9E75',4500);
   if(outsideWarn.length)console.warn('Excel export: punches outside the 14-day grid were skipped for:',[...new Set(outsideWarn)]);
   if(multiCodeWarn.length)console.warn('Excel export: 3+ activity codes at one jobsite/day (parked GM case) for:',[...new Set(multiCodeWarn.filter(Boolean))]);
@@ -4221,13 +4492,16 @@ function consolidatePunchesByDay(punches){
           hrs:ph!=null?ph:0,
           acts:new Set((it.p.activity||[]).filter(a=>a!=='Auto-clocked')),
           jobsite:it.p.jobsite||'—',
-          hasAuto:!!it.p.autoClocked,hasEstimated:!!it.p.estimatedOut,
+          // v50.0: hasEstimated drives the amber "(est.)" row style for both kinds of estimate;
+          // hasEstOut / hasEstDay pick the footnote (open-shift estimate vs estimated future day).
+          hasAuto:!!it.p.autoClocked,hasEstimated:!!(it.p.estimatedOut||it.p.isEstimate),
+          hasEstOut:!!it.p.estimatedOut,hasEstDay:!!it.p.isEstimate,
           hasOverlap:true
         });
       });
     } else {
       const d={date:items[0].in,clockIn:items[0].in,clockOut:items[0].out,hrs:0,acts:new Set(),
-        jobsite:items[0].p.jobsite||'—',hasAuto:false,hasEstimated:false,hasOverlap:false};
+        jobsite:items[0].p.jobsite||'—',hasAuto:false,hasEstimated:false,hasEstOut:false,hasEstDay:false,hasOverlap:false};
       let anyOpen=false;
       items.forEach(it=>{
         if(it.in<d.clockIn)d.clockIn=it.in;
@@ -4236,7 +4510,8 @@ function consolidatePunchesByDay(punches){
         const ph=paidHours(it.p);if(ph!=null)d.hrs+=ph;
         (it.p.activity||[]).forEach(a=>{if(a!=='Auto-clocked')d.acts.add(a);});
         if(it.p.autoClocked)d.hasAuto=true;
-        if(it.p.estimatedOut)d.hasEstimated=true;
+        if(it.p.estimatedOut){d.hasEstimated=true;d.hasEstOut=true;}
+        if(it.p.isEstimate){d.hasEstimated=true;d.hasEstDay=true;} // v50.0
       });
       // A still-open punch merged with an earlier closed one on the same day/site must not show
       // that earlier close time as if the day were done — the row is still open, full stop.
@@ -4340,6 +4615,7 @@ async function generateMasterPDF(){
       doc.text(`Pay period: ${periodFrom} \u2013 ${periodTo}`,ML+3,y+10);
       doc.setFont('helvetica','bold');doc.setFontSize(7);doc.setTextColor(...WHITE);
       doc.text('MASTER ADMIN EXPORT',ML+CW-3,y+6.5,{align:'right'});
+      if(rows.some(r=>r.hasEstDay))doc.text('PRELIMINARY — INCLUDES ESTIMATED DAYS',ML+CW-3,y+10,{align:'right'}); // v50.0
       y+=14;
 
       // ── TIME CARD title ──
@@ -4449,9 +4725,14 @@ async function generateMasterPDF(){
         doc.text('!! Rows marked !! have overlapping punches for the same day/jobsite (e.g. a duplicate clock-in) — verify before finalizing pay.',ML,y);
         y+=4.5;doc.setTextColor(...BLACK);
       }
-      if(rows.some(r=>r.hasEstimated)){
+      if(rows.some(r=>r.hasEstOut)){
         doc.setFont('helvetica','italic');doc.setFontSize(7);doc.setTextColor(214,123,17);
         doc.text('Hours marked (est.) are still clocked in — shown using the employee’s own estimated end time and are PRELIMINARY until they actually clock out.',ML,y);
+        y+=4.5;doc.setTextColor(...BLACK);
+      }
+      if(rows.some(r=>r.hasEstDay)){ // v50.0
+        doc.setFont('helvetica','italic');doc.setFontSize(7);doc.setTextColor(214,123,17);
+        doc.text('Days marked (est.) are ESTIMATED shifts entered before they were worked — PRELIMINARY; they update when the employee clocks in.',ML,y);
         y+=4.5;doc.setTextColor(...BLACK);
       }
       // ── Employee notes (v49.16) ──
@@ -4501,7 +4782,7 @@ async function openEditModal(ref){
   _editEntry=entry;
   // Shared modal: ensure edit-mode UI (the add path toggles these the other way) — v37.0
   addingPunch=false;
-  document.getElementById('edit-modal-title').textContent='Edit punch record';
+  document.getElementById('edit-modal-title').textContent=entry.isEstimate?'Edit estimated day 📅':'Edit punch record';
   document.getElementById('edit-emp-wrap').style.display='';
   document.getElementById('add-emp-wrap').style.display='none';
   document.getElementById('edit-delete-wrap').style.display='';
@@ -4666,11 +4947,19 @@ async function saveEdit(){
       clock_out:aOut?aOut.toISOString():null,
       activities:aActs,auto_clocked:false,manual_entry:true
     };
-    const {error}=await sb.from('punches').insert(payload);
-    if(error){err.textContent='DB error: '+error.message;return}
+    // v50.0: a manual punch on a day with an estimate replaces that estimate (same row).
+    const est=await fetchEstimateForDay(emp.id,aIn);
+    const converted=est?await convertEstimateRow(est,{jobsite:aSite,clock_in:payload.clock_in,
+      clock_out:payload.clock_out,activities:aActs,manual_entry:true}):null;
+    if(!converted){
+      const {error}=await sb.from('punches').insert(payload);
+      if(error){err.textContent='DB error: '+error.message;return}
+    } else if(est.jobsite!==aSite){
+      await cleanupOrphanStatusRow(emp.id,est.jobsite,periodContaining(est.in));
+    }
     const ctx=addPunchCtx;
     closeEditModal();
-    showNotif('✓','Punch added',emp.name+' — '+fmtDt(aIn),'#2f7d31',2600);
+    showNotif('✓',converted?'Estimate replaced':'Punch added',emp.name+' — '+fmtDt(aIn),'#2f7d31',2600);
     if(ctx==='sup')refreshSupLog();
     else if(ctx==='subcorrect'){refreshAdminEmpCorrect();refreshSubmissionsPanel();}
     else refreshMasterLog();
@@ -4693,9 +4982,14 @@ async function saveEdit(){
   // v49.17: minute-precision compare (see clockInMinuteChanged) — the exact-ms version fired on
   // every save because the modal's datetime-local field drops seconds.
   const clockInChanged=clockInMinuteChanged(oldIn,newIn);
+  // v50.0: same estimate rule as My Timecard — today/later stays an estimate (needs an end
+  // time), moved onto a past day it becomes a real manual punch.
+  const estFlag=estimateFlagAfterEdit(e.isEstimate,newIn,nowDate());
+  if(estFlag===true&&!newOut){err.textContent='An estimated day needs an end time.';return}
   // Write to DB
   if(e.dbId){
     const upd={clock_in:newIn.toISOString(),jobsite:newJobsite,activities:newActs};
+    if(estFlag!==undefined){upd.is_estimate=estFlag;if(!estFlag)upd.manual_entry=true;}
     if(clockInChanged)upd.declared_start_time=null;
     if(newOut)upd.clock_out=newOut.toISOString();else upd.clock_out=null;
     if(newOut)upd.estimated_clock_out=null; // v49.7: a real clock-out supersedes the employee's own guess
@@ -4707,6 +5001,7 @@ async function saveEdit(){
   }
   // Update memory
   e.in=newIn;e.out=newOut;e.jobsite=newJobsite;e.activity=newActs;
+  if(estFlag!==undefined){e.isEstimate=estFlag;if(!estFlag)e.manualEntry=true;}
   if(clockInChanged)e.declaredStart=null;
   if(newOut)e.employeeEstimatedOut=null;
   if(editedAfterAuto){e.autoClocked=false;e.editedAfterAuto=true;}
@@ -5454,6 +5749,11 @@ function generatePDF(){
       doc.text('!! Rows marked !! have overlapping punches for the same day/jobsite (e.g. a duplicate clock-in) — verify before finalizing pay.',ML,y);
       y+=4.5;doc.setTextColor(...BLACK);
     }
+    if(rows.some(r=>r.hasEstDay)){ // v50.0
+      doc.setFont('helvetica','italic');doc.setFontSize(7);doc.setTextColor(214,123,17);
+      doc.text('Days marked (est.) are ESTIMATED shifts entered before they were worked — PRELIMINARY; they update when the employee clocks in.',ML,y);
+      y+=4.5;doc.setTextColor(...BLACK);
+    }
 
     // ── Preliminary footnote ──
     if(isPrelim&&estimatedOut){
@@ -5587,16 +5887,18 @@ async function refreshAdminEmpCorrect(){
     // v49.12: this punch's data changed after this site was exported (new or edited) —
     // matches the red pill next to "✓ Exported" one screen up in the Submissions panel.
     const changedFlag=row&&row.stage===TC_STAGE.EXPORTED&&changedSince(e,row.exported_at);
-    const flagged=autoFlag||waiveFlag||startFlag||changedFlag;
+    const estMissFlag=isEstimateNotWorked(e); // v50.0: informational — delete it or keep it
+    const flagged=autoFlag||waiveFlag||startFlag||changedFlag||estMissFlag;
     const flagParts=[];
     if(autoFlag)flagParts.push('Unresolved auto-clock');
     if(waiveFlag)flagParts.push('Pending lunch waive');
     if(startFlag)flagParts.push('Unconfirmed start time');
     if(changedFlag)flagParts.push('Changed after export');
+    if(estMissFlag)flagParts.push('Estimated day — not worked (delete it, or keep it if it should be paid)');
     return `<div style="display:flex;justify-content:space-between;align-items:center;padding:9px 4px;border-bottom:0.5px solid var(--bdr);gap:8px;flex-wrap:wrap;">
       <div style="min-width:0;">
         <span style="font-size:13px;color:var(--txt);font-weight:600;">${e.jobsite||'—'}</span>
-        <div style="font-size:11px;color:var(--txt2);margin-top:2px;">${fmtDt(e.in)} – ${e.out?fmtDt(e.out):'still clocked in'}${!e.out&&e.employeeEstimatedOut?` · est. out ${fmt(e.employeeEstimatedOut)}`:''}</div>
+        <div style="font-size:11px;color:var(--txt2);margin-top:2px;">${fmtDt(e.in)} – ${e.out?fmtDt(e.out):'still clocked in'}${!e.out&&e.employeeEstimatedOut?` · est. out ${fmt(e.employeeEstimatedOut)}`:''}${e.isEstimate?` ${estimateBadgeHtml(e)}`:''}</div>
         ${flagged?`<div style="font-size:11px;color:var(--red);margin-top:2px;">⚠️ ${flagParts.join(' · ')}</div>`:''}
       </div>
       <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
@@ -5720,6 +6022,9 @@ async function refreshSubmissionsPanel(){
       if(autoCount)flagParts.push(`${autoCount} unresolved auto-clock${autoCount!==1?'s':''}`);
       if(waiveCount)flagParts.push(`${waiveCount} pending waive${waiveCount!==1?'s':''}`);
       if(unconfirmedCount)flagParts.push(`${unconfirmedCount} unconfirmed start time${unconfirmedCount!==1?'s':''}`);
+      // v50.0: informational only — never in `blocked` below
+      const estMissCount=sitePunches.filter(p=>isEstimateNotWorked(p)).length;
+      if(estMissCount)flagParts.push(`${estMissCount} estimated day${estMissCount!==1?'s':''} not worked`);
       const hasFlag=flagParts.length>0;
       const blocked=autoCount>0||waiveCount>0||unconfirmedCount>0;
       const canOverride=(neverSubmitted||stuckEmp)&&!blocked;
@@ -6184,7 +6489,7 @@ async function doArchivePunches(rows,cutoff){
   btn.disabled=true;
   status.textContent='Downloading…';status.style.color='var(--txt2)';
   try{
-    const payload={archived_at:nowDate().toISOString(),cutoff:cutoff.toISOString(),app_version:'v49.21',tables:{punches:rows}};
+    const payload={archived_at:nowDate().toISOString(),cutoff:cutoff.toISOString(),app_version:'v50.0',tables:{punches:rows}};
     const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
     const url=URL.createObjectURL(blob);
     const a=document.createElement('a');
@@ -6233,7 +6538,7 @@ async function runBackup(){
       if(error)throw new Error(`${step.key}: ${error.message}`);
       tables[step.key]=data||[];
     }
-    const payload={backed_up_at:nowDate().toISOString(),app_version:'v49.21',tables};
+    const payload={backed_up_at:nowDate().toISOString(),app_version:'v50.0',tables};
     const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
     const url=URL.createObjectURL(blob);
     const a=document.createElement('a');

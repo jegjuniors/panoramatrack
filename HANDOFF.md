@@ -1,6 +1,6 @@
 # PanoramaTrack — Handoff
 
-**Version:** v49.21 *(company time zone (admin setting, default Calgary) used everywhere + phone-clock correction + fixed the winter pay-period DST bug — **both migrations run Dec 14; committed + pushed (66925b7)**. v49.20: date readout under every clock field. v49.19: light-mode logo card. v49.18: employee PDF export)*
+**Version:** v50.0 *(estimated future days for holiday early payroll — **coded, NOT committed, migration NOT run**. v49.21: company time zone + server clock + DST period fix (shipped, device-checked Dec 14). v49.20: date readout under every clock field)*
 **Last handoff update:** December 14, 2026
 
 > This is the living handoff file. Sections 1–4 below are the current state — read them first.
@@ -11,6 +11,28 @@
 
 ## 1. Current Status — what was just completed
 
+- **v50.0 — Estimated future days (holiday early payroll).** `app.js`/`index.html`/`styles.css`,
+  **new `migration_estimated_days.sql` (not run yet)**. The office wants timecards handed in
+  before Christmas, so the rest of the **current** pay period can be filled with estimated shifts:
+  1. **Entry:** My Timecard "📅 Add estimated days (handing in early)" (self, open sites only), and
+     "📅 Estimated days" beside "+ Add punch" in the supervisor log (crew first, "Show all
+     employees" to widen) and the master log (full roster). One modal: tick employees, tick days
+     (today → period end; Weekdays/All/None), start/end (defaults = scheduled start/end), jobsite,
+     activities. A day that already has any punch for that employee is skipped (listed after).
+  2. **Storage:** a normal punch row with `is_estimate=true`, planned in/out, `manual_entry=false`.
+     Normal pay rules apply (7:00–3:30 → 8.0h), unlike the v49.7 open-shift estimate (exact).
+  3. **Auto-correct:** kiosk clock-in on a day with an estimate **updates that row** (real time,
+     `is_estimate=false`, actual site) — no duplicate. Being an update, `updated_at` moves, so the
+     v49.12 "Updated since sent/export" flag + "re-export changed only" catch it. "Add a missed
+     punch" (employee) / "+ Add punch" (supervisor/admin) on an estimated day replaces it the same way.
+  4. **Not worked:** an estimate whose day ended with no clock-in shows red "⚠️ Estimated — not
+     worked" (supervisor log row + card count, master log, admin correction modal, Submissions
+     panel). Informational, never blocks, **never auto-deleted** (keep it for a paid stat holiday).
+  5. **Edits:** an estimate edited for today/later stays one (end time required); moved to a past
+     day it becomes a real manual punch.
+  6. **Exports:** amber "(est.)" rows + own footnote on the employee, supervisor and master PDFs;
+     master PDF header adds "PRELIMINARY — INCLUDES ESTIMATED DAYS"; Excel summary counts them.
+  - Version badge/`app_version` → **v50.0** (whole-number bump, Julio's call). Detail in the changelog.
 - **v49.21 — company time zone + server clock (+ pay-period DST fix).** `app.js`/`index.html`/
   `submission-notify-edge-function.ts`, **two migrations (not run yet)**. Trigger: a Calgary
   employee's phone was set to Winnipeg and the app showed (and computed with) Winnipeg time.
@@ -47,7 +69,15 @@
 
 ## 2. Active State
 
-- **Branch:** `main` — **v49.21 committed + pushed (66925b7), both migrations run Dec 14** (working tree: `app.js`, `index.html`, `submission-notify-edge-function.ts`, new `migration_app_timezone.sql` + `migration_fix_period_start_dst.sql`, this file). `node --check` OK. Harnesses (real code sliced from `app.js`): 37 time-zone assertions give byte-identical results with the machine set to Calgary, Winnipeg, Newfoundland, Tokyo and UTC (DST days, midnight edges, rounding, sched start/end, input round-trips, periods); a ~3,800-sample sweep May 2026–Dec 2027 confirms every period is Mon 00:00–Sun 23:59 Calgary and matches the old code wherever the old code was right; 6 server-clock assertions (1 h behind, 20 min ahead, 20 s ignored, missing header, file://). Not checked on a device. v49.20 committed + pushed Nov 12. Untracked scratch files `CURRENT_STATE.md`, `app-DESKTOP-DIE9BC6.js`, `index-DESKTOP-DIE9BC6.html` are OneDrive/old copies and deliberately not committed.
+- **v50.0 (working tree, uncommitted):** `app.js`, `index.html`, `styles.css`, new
+  `migration_estimated_days.sql`, this file. `node --check app.js` OK. Harness (33 assertions,
+  real functions sliced from `app.js`): day options (today → period end, none after it, all 14
+  before it), shift times incl. overnight + DST day, row builder (skip days with a punch,
+  string/number ids, same day twice → one row), clock-in matching (earliest estimate that day,
+  Calgary 23:59 vs 00:01 edge, real punches never picked), not-worked flag, edit rule, pay rules
+  (estimate 8.0h vs open-shift synthetic 8.5h), no start-time flag on estimates, PDF row flags,
+  `dbRowToEntry` with/without the column. **Not checked on a device / live DB.**
+- **Branch:** `main` — **v49.21 committed + pushed (66925b7), both migrations run Dec 14** (working tree: `app.js`, `index.html`, `submission-notify-edge-function.ts`, new `migration_app_timezone.sql` + `migration_fix_period_start_dst.sql`, this file). `node --check` OK. Harnesses (real code sliced from `app.js`): 37 time-zone assertions give byte-identical results with the machine set to Calgary, Winnipeg, Newfoundland, Tokyo and UTC (DST days, midnight edges, rounding, sched start/end, input round-trips, periods); a ~3,800-sample sweep May 2026–Dec 2027 confirms every period is Mon 00:00–Sun 23:59 Calgary and matches the old code wherever the old code was right; 6 server-clock assertions (1 h behind, 20 min ahead, 20 s ignored, missing header, file://). **Real-device check DONE (Dec 14, 2026):** badge v49.21, Calgary time on a phone set elsewhere, notice, periods and sent states all confirmed by Julio. v49.20 committed + pushed Nov 12. Untracked scratch files `CURRENT_STATE.md`, `app-DESKTOP-DIE9BC6.js`, `index-DESKTOP-DIE9BC6.html` are OneDrive/old copies and deliberately not committed.
   v49.16's notes still need their migration, see below.
 - **Build/test status:** no build step and no CI — the app is static `index.html` + `app.js` +
   `styles.css` served as-is. `node --check app.js` passes (current working tree, v49.18 included).
@@ -121,21 +151,29 @@
      Moves Sunday `period_start` keys (15-day span) to the Monday in `pt_timecard_status`,
      `pt_timecard_notes`, `submissions`. Run it **right after deploying v49.21**, and once more a
      day or two later (phones still on the old version keep writing Sunday keys until they reload).
+  9. **`migration_estimated_days.sql` — NOT run yet (v50.0).** Adds `punches.is_estimate boolean
+     NOT NULL DEFAULT false` + a partial index for the clock-in lookup. Existing table → no new
+     GRANTs. Run it **before** deploying v50.0: until it runs, saving estimates fails with a
+     "needs a database update" message and clock-in just inserts as before (lookup errors → ignored).
   - v49.3 through v49.6, v49.11, v49.13, v49.14, v49.15 added no migration.
 - **Submission-notification feature:** code-complete, Edge Function deployed, `RESEND_API_KEY`
   secret set, settings UI wired, confirmed working. Still being watched over a full pay period.
 
 ## 3. Next Steps
 
-00. **Ship v49.21 (in this order):** commit + push → run `migration_app_timezone.sql` → run
-   `migration_fix_period_start_dst.sql` (preview first) → re-paste `submission-notify-edge-function.ts`
-   into the Supabase Dashboard → in the app, Settings shows "Mountain Time (Calgary / Edmonton)".
-   Re-run the DST fix migration's preview a day or two later (should stay 0). **Device check:** set a test phone to Winnipeg
-   (automatic time on) → punch screen shows Calgary time + the amber notice; clock in/out, My
-   Timecard and the edit fields all show Calgary times. Turn automatic time off and move the clock
-   an hour → the notice says it's off and a punch still saves at the real time. Supervisor log
-   "Current" should read Dec 14 – Dec 27 (Monday start); last period's Sent/Submitted states and
-   notes should still show after the fix migration.
+v0. **Ship v50.0 (before the holiday payroll run):** commit + push (on Julio's go-ahead) → run
+   `migration_estimated_days.sql` → deploy. **Device check:** (a) My Timecard → 📅 → tick a few
+   days → they show amber "📅 Estimate", the day totals use normal pay rules, Submit shows the
+   estimate wording. (b) Next morning, clock in on an estimated day → the estimate row becomes the
+   live punch (one row, not two; supervisor sees "Updated since sent" if it was sent). (c) Supervisor
+   bulk-add for 2–3 crew; check the skipped-days alert. (d) A day left unworked shows the red
+   "Estimated — not worked" flag the day after. (e) Eyeball the three PDFs ("(est.)" rows, footnote,
+   master header line) and the Excel summary message. (f) The modal on a phone (long employee list
+   scrolls inside the modal — native scrollbar is invisible on mobile; fine for a short list).
+v1. **After the holidays:** admin uses "re-export changed only" for the true-up; clear any
+   "not worked" estimates that shouldn't be paid before the final export.
+00. **v49.21 shipped + device-checked Dec 14.** Only follow-up: re-run the
+   `migration_fix_period_start_dst.sql` preview in a day or two (should stay 0; if not, run step 2).
 000. **Check exports/periods since Nov 1** for the Sunday bug's side effects: a Sunday shift on a
    period's first Sunday could appear in two periods, and the Excel week grid started on Sunday
    (the period's last Sunday was dropped as "outside the 14-day grid", with a warning). Only matters
@@ -198,6 +236,11 @@
 
 ## 4. Blockers / Notes
 
+- **v50.0 rules:** `isEstimate` (DB `is_estimate`, a stored estimated day — normal pay rules) is
+  deliberately separate from `estimatedOut` (transient synthetic close — exact, no rules) and
+  `employeeEstimatedOut` (v49.7 note on an open punch). An estimate must always have a clock-out,
+  or the kiosk would treat it as "still clocked in" — every write path enforces that. Estimates
+  are current-period only and never auto-deleted.
 - **v49.21 rule:** never use `new Date()`, `getHours`/`setHours`/`getDate`/`setDate`/`getDay`, a
   `toLocale*` call without `timeZone:APP_TZ`, or `new Date('YYYY-MM-DD…')` for wall-clock work —
   use `nowDate()` and the `z*` helpers. `fmtDtReadout` is the one deliberate exception (pure
@@ -290,6 +333,38 @@
 _Everything below is background context, kept from the former `CURRENT_STATE.md`. The
 version entries are newest-first; v47.5–v49.17 are current, v44.1–v47.4 history was never
 backfilled, v44.0 and earlier are the original log._
+
+---
+
+## 🚧 v50.0 — Estimated future days (holiday early payroll)
+
+**Status:** coded, `node --check` + 33-assertion harness pass; **not committed, migration not run,
+not device-checked.** Julio's ask (Dec 14): the office wants timecards early for Christmas with
+estimated times for days not yet worked, which should correct themselves once the employee
+actually punches. v49.7 only covered a shift already in progress (estimated clock-out on an open
+punch); there was no way to estimate a day that hadn't started, and "Add a missed punch" on a
+future date made a real-looking punch that the real clock-in then duplicated.
+
+**Design decisions (Julio):** both employees and supervisors/admin can enter them; unworked days
+are flagged, not deleted; normal pay rules; always available; current pay period only.
+
+**What shipped (code):**
+- `migration_estimated_days.sql` — `punches.is_estimate` + partial index `(employee_id, clock_in)
+  WHERE is_estimate`.
+- `app.js` helper block after `isPendingWaive()`: `isEstimateNotWorked`, `estDayOptions`,
+  `estShiftTimes`, `buildEstimateRows`, `pickEstimateForDay`, `fetchEstimateForDay`,
+  `convertEstimateRow` (update guarded on `is_estimate=true`; clears auto/waive/declared-start/
+  estimated-out), `estimateFlagAfterEdit`, `estimateBadgeHtml`, and the modal
+  (`openEstDaysModal`/`saveEstDays`/…; markup `#est-modal-bg` in `index.html`).
+- Write paths: kiosk clock-in (lookup → convert → else insert; site change → orphan status-row
+  cleanup), `saveMyTcEdit` (add converts; edit keeps/clears the flag), `saveEdit` (same for
+  supervisor/admin). `needsStartTimeConfirm` ignores estimates.
+- Display: My Timecard card (badge + "replaced by your real times…" line), supervisor log (badge,
+  `row-est`, card counts), master log (badge, preview count), admin correction modal, Submissions
+  panel flag (non-blocking). Early-submit confirm wording changes when estimates are upcoming.
+- Exports: `consolidatePunchesByDay` sets `hasEstDay`/`hasEstOut` (both also `hasEstimated` for
+  the amber row); each PDF picks its footnote from those. Excel summary message counts estimates.
+- `styles.css`: `.b-est`, `.b-estx`, `tr.row-est`, modal list styles (theme vars only).
 
 ---
 
