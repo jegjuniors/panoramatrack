@@ -1,6 +1,6 @@
 # PanoramaTrack — Handoff
 
-**Version:** v50.0 *(estimated future days for holiday early payroll — **coded, NOT committed, migration NOT run**. v49.21: company time zone + server clock + DST period fix (shipped, device-checked Dec 14). v49.20: date readout under every clock field)*
+**Version:** v50.0 *(estimated future days for holiday early payroll — **committed + pushed (db0d1c5), migration run Dec 14; device check pending**. v49.21: company time zone + server clock + DST period fix (shipped, device-checked Dec 14). v49.20: date readout under every clock field)*
 **Last handoff update:** December 14, 2026
 
 > This is the living handoff file. Sections 1–4 below are the current state — read them first.
@@ -12,7 +12,7 @@
 ## 1. Current Status — what was just completed
 
 - **v50.0 — Estimated future days (holiday early payroll).** `app.js`/`index.html`/`styles.css`,
-  **new `migration_estimated_days.sql` (not run yet)**. The office wants timecards handed in
+  **new `migration_estimated_days.sql` (run Dec 14)**. The office wants timecards handed in
   before Christmas, so the rest of the **current** pay period can be filled with estimated shifts:
   1. **Entry:** My Timecard "📅 Add estimated days (handing in early)" (self, open sites only), and
      "📅 Estimated days" beside "+ Add punch" in the supervisor log (crew first, "Show all
@@ -34,7 +34,7 @@
      master PDF header adds "PRELIMINARY — INCLUDES ESTIMATED DAYS"; Excel summary counts them.
   - Version badge/`app_version` → **v50.0** (whole-number bump, Julio's call). Detail in the changelog.
 - **v49.21 — company time zone + server clock (+ pay-period DST fix).** `app.js`/`index.html`/
-  `submission-notify-edge-function.ts`, **two migrations (not run yet)**. Trigger: a Calgary
+  `submission-notify-edge-function.ts`, **two migrations (both run Dec 14)**. Trigger: a Calgary
   employee's phone was set to Winnipeg and the app showed (and computed with) Winnipeg time.
   1. **Admin setting** "Company time zone" (Settings tab, top) → `pt_settings.app_timezone`,
      default `America/Edmonton`. Every clock, log, PDF, Excel, pay rule (rounding, scheduled
@@ -69,8 +69,8 @@
 
 ## 2. Active State
 
-- **v50.0 (working tree, uncommitted):** `app.js`, `index.html`, `styles.css`, new
-  `migration_estimated_days.sql`, this file. `node --check app.js` OK. Harness (33 assertions,
+- **v50.0 committed + pushed to `main` (db0d1c5); `migration_estimated_days.sql` run Dec 14.**
+  Files: `app.js`, `index.html`, `styles.css`, new `migration_estimated_days.sql`, this file. `node --check app.js` OK. Harness (33 assertions,
   real functions sliced from `app.js`): day options (today → period end, none after it, all 14
   before it), shift times incl. overnight + DST day, row builder (skip days with a punch,
   string/number ids, same day twice → one row), clock-in matching (earliest estimate that day,
@@ -151,18 +151,18 @@
      Moves Sunday `period_start` keys (15-day span) to the Monday in `pt_timecard_status`,
      `pt_timecard_notes`, `submissions`. Run it **right after deploying v49.21**, and once more a
      day or two later (phones still on the old version keep writing Sunday keys until they reload).
-  9. **`migration_estimated_days.sql` — NOT run yet (v50.0).** Adds `punches.is_estimate boolean
+  9. **`migration_estimated_days.sql` — run (Dec 14, 2026).** Adds `punches.is_estimate boolean
      NOT NULL DEFAULT false` + a partial index for the clock-in lookup. Existing table → no new
-     GRANTs. Run it **before** deploying v50.0: until it runs, saving estimates fails with a
-     "needs a database update" message and clock-in just inserts as before (lookup errors → ignored).
+     GRANTs. (Without it, saving estimates fails with a "needs a database update" message and
+     clock-in just inserts as before — lookup errors are ignored.)
   - v49.3 through v49.6, v49.11, v49.13, v49.14, v49.15 added no migration.
 - **Submission-notification feature:** code-complete, Edge Function deployed, `RESEND_API_KEY`
   secret set, settings UI wired, confirmed working. Still being watched over a full pay period.
 
 ## 3. Next Steps
 
-v0. **Ship v50.0 (before the holiday payroll run):** commit + push (on Julio's go-ahead) → run
-   `migration_estimated_days.sql` → deploy. **Device check:** (a) My Timecard → 📅 → tick a few
+v0. **v50.0 is live (pushed db0d1c5, migration run Dec 14) — device check before the holiday
+   payroll run:** (a) My Timecard → 📅 → tick a few
    days → they show amber "📅 Estimate", the day totals use normal pay rules, Submit shows the
    estimate wording. (b) Next morning, clock in on an estimated day → the estimate row becomes the
    live punch (one row, not two; supervisor sees "Updated since sent" if it was sent). (c) Supervisor
@@ -338,8 +338,8 @@ backfilled, v44.0 and earlier are the original log._
 
 ## 🚧 v50.0 — Estimated future days (holiday early payroll)
 
-**Status:** coded, `node --check` + 33-assertion harness pass; **not committed, migration not run,
-not device-checked.** Julio's ask (Dec 14): the office wants timecards early for Christmas with
+**Status:** coded, `node --check` + 33-assertion harness pass; committed + pushed (db0d1c5),
+`migration_estimated_days.sql` run Dec 14, 2026; **not yet device-checked.** Julio's ask (Dec 14): the office wants timecards early for Christmas with
 estimated times for days not yet worked, which should correct themselves once the employee
 actually punches. v49.7 only covered a shift already in progress (estimated clock-out on an open
 punch); there was no way to estimate a day that hadn't started, and "Add a missed punch" on a
