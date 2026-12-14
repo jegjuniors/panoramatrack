@@ -1,6 +1,6 @@
 # PanoramaTrack — Handoff
 
-**Version:** v49.21 *(company time zone (admin setting, default Calgary) used everywhere + phone-clock correction + fixed the winter pay-period DST bug — **two migrations, not yet run; NOT committed**. v49.20: date readout under every clock field. v49.19: light-mode logo card. v49.18: employee PDF export)*
+**Version:** v49.21 *(company time zone (admin setting, default Calgary) used everywhere + phone-clock correction + fixed the winter pay-period DST bug — **both migrations run Dec 14; committed + pushed (66925b7)**. v49.20: date readout under every clock field. v49.19: light-mode logo card. v49.18: employee PDF export)*
 **Last handoff update:** December 14, 2026
 
 > This is the living handoff file. Sections 1–4 below are the current state — read them first.
@@ -27,7 +27,7 @@
      summer anchor, so since clocks fell back **Nov 1 2026 every period started on the Sunday**
      (e.g. Nov 29–Dec 13 instead of Nov 30–Dec 13). Status/notes/submission rows written since
      then carry that Sunday `period_start` → `migration_fix_period_start_dst.sql` moves them.
-  5. Email notice date now in the company zone (Edge Function must be re-pasted).
+  5. Email notice date now in the company zone (Edge Function re-pasted + deployed Dec 14).
   - Version badge/`app_version` → v49.21. Detail in the changelog.
 - **v49.20** — spelled-out date readout under every clock in/out field. No migration.
 - **v49.19** — light-mode logo shown as a rounded dark card. CSS only.
@@ -47,7 +47,7 @@
 
 ## 2. Active State
 
-- **Branch:** `main` — **v49.21 coded, NOT committed/pushed** (working tree: `app.js`, `index.html`, `submission-notify-edge-function.ts`, new `migration_app_timezone.sql` + `migration_fix_period_start_dst.sql`, this file). `node --check` OK. Harnesses (real code sliced from `app.js`): 37 time-zone assertions give byte-identical results with the machine set to Calgary, Winnipeg, Newfoundland, Tokyo and UTC (DST days, midnight edges, rounding, sched start/end, input round-trips, periods); a ~3,800-sample sweep May 2026–Dec 2027 confirms every period is Mon 00:00–Sun 23:59 Calgary and matches the old code wherever the old code was right; 6 server-clock assertions (1 h behind, 20 min ahead, 20 s ignored, missing header, file://). Not checked on a device. v49.20 committed + pushed Nov 12. Untracked scratch files `CURRENT_STATE.md`, `app-DESKTOP-DIE9BC6.js`, `index-DESKTOP-DIE9BC6.html` are OneDrive/old copies and deliberately not committed.
+- **Branch:** `main` — **v49.21 committed + pushed (66925b7), both migrations run Dec 14** (working tree: `app.js`, `index.html`, `submission-notify-edge-function.ts`, new `migration_app_timezone.sql` + `migration_fix_period_start_dst.sql`, this file). `node --check` OK. Harnesses (real code sliced from `app.js`): 37 time-zone assertions give byte-identical results with the machine set to Calgary, Winnipeg, Newfoundland, Tokyo and UTC (DST days, midnight edges, rounding, sched start/end, input round-trips, periods); a ~3,800-sample sweep May 2026–Dec 2027 confirms every period is Mon 00:00–Sun 23:59 Calgary and matches the old code wherever the old code was right; 6 server-clock assertions (1 h behind, 20 min ahead, 20 s ignored, missing header, file://). Not checked on a device. v49.20 committed + pushed Nov 12. Untracked scratch files `CURRENT_STATE.md`, `app-DESKTOP-DIE9BC6.js`, `index-DESKTOP-DIE9BC6.html` are OneDrive/old copies and deliberately not committed.
   v49.16's notes still need their migration, see below.
 - **Build/test status:** no build step and no CI — the app is static `index.html` + `app.js` +
   `styles.css` served as-is. `node --check app.js` passes (current working tree, v49.18 included).
@@ -112,10 +112,12 @@
      period_start, period_end, note, updated_at; unique on employee_id+period_start; RLS disabled
      like the rest). Ran before Oct 30, 2026 (presumably), so it got Supabase's old automatic Data
      API grants — it has no explicit GRANTs in the file, which is fine for the live table only.
-  7. **`migration_app_timezone.sql` — NOT RUN.** Adds `pt_settings.app_timezone` (default
+  7. **`migration_app_timezone.sql` — run (Dec 14, 2026).** Adds `pt_settings.app_timezone` (default
      `America/Edmonton`). Existing table → no new GRANTs. Until it runs the app still uses Calgary
      (default) and Settings saves the pay rules but warns the zone wasn't saved.
-  8. **`migration_fix_period_start_dst.sql` — NOT RUN.** Run step 1 (preview) first, then step 2.
+  8. **`migration_fix_period_start_dst.sql` — run (Dec 14, 2026); preview counts now 0.** Three
+     clashing pairs (employee 60, Bluevale, Nov 1/15/29) were resolved by hand: kept the Monday
+     `sup_submitted` rows 353/375/390, deleted the Sunday `emp_submitted` rows 350/365/383.
      Moves Sunday `period_start` keys (15-day span) to the Monday in `pt_timecard_status`,
      `pt_timecard_notes`, `submissions`. Run it **right after deploying v49.21**, and once more a
      day or two later (phones still on the old version keep writing Sunday keys until they reload).
@@ -128,7 +130,7 @@
 00. **Ship v49.21 (in this order):** commit + push → run `migration_app_timezone.sql` → run
    `migration_fix_period_start_dst.sql` (preview first) → re-paste `submission-notify-edge-function.ts`
    into the Supabase Dashboard → in the app, Settings shows "Mountain Time (Calgary / Edmonton)".
-   Re-run the DST fix migration a day or two later. **Device check:** set a test phone to Winnipeg
+   Re-run the DST fix migration's preview a day or two later (should stay 0). **Device check:** set a test phone to Winnipeg
    (automatic time on) → punch screen shows Calgary time + the amber notice; clock in/out, My
    Timecard and the edit fields all show Calgary times. Turn automatic time off and move the clock
    an hour → the notice says it's off and a punch still saves at the real time. Supervisor log
